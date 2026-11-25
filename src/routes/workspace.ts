@@ -35,6 +35,7 @@ import { randomUUID } from 'crypto';
 import { insertAuditLog } from '../lib/audit';
 import { categoryRoot, categorySubtreeIds, loadCategoryHierarchy } from '../lib/category-hierarchy';
 import { isRateLimitedDistributed } from '../lib/rate-limit';
+import { loadRatesToBase, reportingAmount } from '../lib/reporting-currency';
 
 // ===========================
 // 辅助函数
@@ -864,7 +865,7 @@ workspaceRouter.get('/analytics', async (c) => {
   const naturalMonth = c.req.query('natural_month') === 'true';
 
   // 含共享账本
-  let ledgerQuery = `SELECT DISTINCT l.id FROM ledgers l
+  let ledgerQuery = `SELECT DISTINCT l.id, l.currency FROM ledgers l
     LEFT JOIN ledger_members lm ON l.id = lm.ledger_id AND lm.user_id = ?
     WHERE (l.user_id = ? OR lm.user_id = ?)`;
   const ledgerParams: string[] = [userId, userId, userId];
@@ -874,7 +875,7 @@ workspaceRouter.get('/analytics', async (c) => {
     ledgerParams.push(ledgerId, ledgerId);
   }
 
-  const ledgers = await db.prepare(ledgerQuery).bind(...ledgerParams).all<{ id: string }>();
+  const ledgers = await db.prepare(ledgerQuery).bind(...ledgerParams).all<{ id: string; currency: string | null }>();
 
   if (ledgers.results.length === 0) {
     return c.json({
@@ -887,6 +888,14 @@ workspaceRouter.get('/analytics', async (c) => {
   }
 
   const ledgerInternalIds = ledgers.results.map((l) => l.id);
+  const ledgerCurrencyById = new Map(
+    ledgers.results.map((ledger) => [ledger.id, (ledger.currency || 'CNY').toUpperCase()]),
+  );
+  let reportingCurrency = ledgerCurrencyById.get(ledgerInternalIds[0]) || 'CNY';
+  if (ledgerInternalIds.length > 1) {
+    const profile = await db.prepare('SELECT primary_currency FROM user_profiles WHERE user_id = ?').bind(userId).first<{ primary_currency: string | null }>();
+    reportingCurrency = (profile?.primary_currency || reportingCurrency).toUpperCase();
+  }
 
   // 获取 month_start_day（单账本时使用该账本的设置，多账本默认 1）
   let monthStartDay = 1;
@@ -896,7 +905,7 @@ workspaceRouter.get('/analytics', async (c) => {
   }
 
   // exclude_from_stats=true 的交易不计入收支统计（与原版对齐）
-  let txQuery = `SELECT tx_type, COALESCE(native_amount, amount) as effective_amount, happened_at, category_sync_id, category_name FROM read_tx_projection WHERE ledger_id IN (${ledgerInternalIds.map(() => '?').join(',')}) AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)`;
+  let txQuery = `SELECT ledger_id, tx_type, amount, native_amount, currency_code, happened_at, category_sync_id, category_name FROM read_tx_projection WHERE ledger_id IN (${ledgerInternalIds.map(() => '?').join(',')}) AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)`;
   const txParams: (string | number)[] = [...ledgerInternalIds];
 
   // 计算日期范围（与原版 _analytics_range 对齐）
@@ -962,7 +971,24 @@ workspaceRouter.get('/analytics', async (c) => {
   const txRows = await db
     .prepare(txQuery)
     .bind(...txParams)
-    .all<{ tx_type: string; effective_amount: number; amount: number; happened_at: string; category_sync_id: string | null; category_name: string | null }>();
+    .all<{ ledger_id: string; tx_type: string; amount: number; native_amount: number | null; currency_code: string | null; happened_at: string; category_sync_id: string | null; category_name: string | null }>();
+
+  const currenciesNeedingRates = new Set<string>();
+  for (const tx of txRows.results) {
+    const ledgerCurrency = ledgerCurrencyById.get(tx.ledger_id) || reportingCurrency;
+    if (tx.native_amount != null) {
+      if (ledgerCurrency !== reportingCurrency) currenciesNeedingRates.add(ledgerCurrency);
+    } else {
+      const transactionCurrency = (tx.currency_code || ledgerCurrency).toUpperCase();
+      if (transactionCurrency !== reportingCurrency) currenciesNeedingRates.add(transactionCurrency);
+    }
+  }
+  const rateResult = await loadRatesToBase(
+    db,
+    userId,
+    reportingCurrency,
+    currenciesNeedingRates,
+  );
 
   const analyticsCategoryHierarchy = await loadCategoryHierarchy(db, filterUserId ?? userId);
   let incomeTotal = 0;
@@ -974,8 +1000,16 @@ workspaceRouter.get('/analytics', async (c) => {
   let firstTxAt: string | null = null;
   let lastTxAt: string | null = null;
 
+  const missingCurrencies = new Set(rateResult.missing);
   for (const tx of txRows.results) {
-    const amt = Number(tx.effective_amount ?? tx.amount ?? 0);
+    const ledgerCurrency = ledgerCurrencyById.get(tx.ledger_id) || reportingCurrency;
+    const converted = reportingAmount(
+      { ...tx, ledger_currency: ledgerCurrency },
+      reportingCurrency,
+      rateResult.rates,
+    );
+    const amt = converted ?? 0;
+    if (converted == null) missingCurrencies.add((tx.currency_code || ledgerCurrency).toUpperCase());
     const reportingCategoryName = categoryRoot(analyticsCategoryHierarchy, tx.category_sync_id)?.name
       ?? tx.category_name
       ?? 'Uncategorized';
@@ -1078,6 +1112,8 @@ workspaceRouter.get('/analytics', async (c) => {
     series,
     category_ranks: categoryRanks,
     anomaly_months: anomalyMonths,
+    currency: reportingCurrency,
+    missing_currencies: [...missingCurrencies].sort(),
     range: { scope, metric, period, start_at: null, end_at: null },
   });
 });

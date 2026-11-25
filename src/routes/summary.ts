@@ -13,11 +13,7 @@
  */
 
 import { Hono } from 'hono';
-
-
-function nowUtc(): string {
-  return new Date().toISOString();
-}
+import { loadRatesToBase, reportingAmount } from '../lib/reporting-currency';
 
 type Bindings = {
   DB: D1Database;
@@ -54,45 +50,60 @@ summaryRouter.get('/', async (c) => {
   }
 
   const ledger = await db
-    .prepare('SELECT id, external_id FROM ledgers WHERE user_id = ? AND external_id = ?')
+    .prepare('SELECT id, external_id, currency FROM ledgers WHERE user_id = ? AND external_id = ?')
     .bind(userId, ledgerExternalId)
-    .first<{ id: string; external_id: string }>();
+    .first<{ id: string; external_id: string; currency: string | null }>();
 
   if (!ledger) {
     return c.json({ error: 'Ledger not found' }, 404);
   }
 
-  const stats = await db
+  const rows = await db
     .prepare(
       `SELECT
-         COUNT(*) as tx_count,
-         COALESCE(SUM(CASE WHEN tx_type = 'income' THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as income_total,
-         COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as expense_total,
-         MIN(happened_at) as first_tx_at,
-         MAX(happened_at) as last_tx_at
+         tx_type, amount, native_amount, currency_code, happened_at
        FROM read_tx_projection
        WHERE ledger_id = ?
        AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)`
     )
     .bind(ledger.id)
-    .first<{
-      tx_count: number;
-      income_total: number;
-      expense_total: number;
-      first_tx_at: string | null;
-      last_tx_at: string | null;
-    }>();
+    .all<{ tx_type: string; amount: number; native_amount: number | null; currency_code: string | null; happened_at: string }>();
 
-  const incomeTotal = stats?.income_total ?? 0;
-  const expenseTotal = stats?.expense_total ?? 0;
+  const baseCurrency = (ledger.currency || 'CNY').toUpperCase();
+  const currenciesNeedingRates = new Set(
+    rows.results
+      .filter((row) => row.native_amount == null)
+      .map((row) => (row.currency_code || baseCurrency).toUpperCase())
+      .filter((quote) => quote !== baseCurrency),
+  );
+  const rateResult = await loadRatesToBase(db, userId, baseCurrency, currenciesNeedingRates);
+  const missingCurrencies = new Set(rateResult.missing);
+  let incomeTotal = 0;
+  let expenseTotal = 0;
+  for (const row of rows.results) {
+    const converted = reportingAmount(
+      { ...row, ledger_currency: baseCurrency },
+      baseCurrency,
+      rateResult.rates,
+    );
+    if (converted == null) {
+      missingCurrencies.add((row.currency_code || baseCurrency).toUpperCase());
+      continue;
+    }
+    if (row.tx_type === 'income') incomeTotal += converted;
+    if (row.tx_type === 'expense') expenseTotal += converted;
+  }
+  const happenedAt = rows.results.map((row) => row.happened_at).sort();
 
   return c.json({
     ledger_id: ledger.external_id,
-    transaction_count: stats?.tx_count ?? 0,
+    transaction_count: rows.results.length,
     income_total: incomeTotal,
     expense_total: expenseTotal,
     balance: incomeTotal - expenseTotal,
-    latest_happened_at: stats?.last_tx_at ?? null,
+    latest_happened_at: happenedAt.at(-1) ?? null,
+    currency: baseCurrency,
+    missing_currencies: [...missingCurrencies].sort(),
   });
 });
 

@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import readRouter from '../../src/routes/read';
 import workspaceRouter from '../../src/routes/workspace';
 import csvRouter from '../../src/routes/csv';
+import summaryRouter from '../../src/routes/summary';
 import { createRealDb } from '../helpers/realsql-db';
 
 let sqlite: DatabaseSync;
@@ -21,6 +22,8 @@ beforeEach(() => {
     CREATE TABLE user_account_projection (sync_id TEXT PRIMARY KEY,user_id TEXT,name TEXT,account_type TEXT,currency TEXT,initial_balance REAL DEFAULT 0,note TEXT,credit_limit REAL,billing_day INTEGER,payment_due_day INTEGER,bank_name TEXT,card_last_four TEXT,hidden INTEGER DEFAULT 0,source_change_id INTEGER DEFAULT 0);
     CREATE TABLE read_tx_projection (ledger_id TEXT NOT NULL,sync_id TEXT NOT NULL,user_id TEXT NOT NULL,tx_type TEXT NOT NULL,amount REAL DEFAULT 0,transfer_to_amount REAL,happened_at TEXT NOT NULL,note TEXT,category_sync_id TEXT,category_name TEXT,category_kind TEXT,account_sync_id TEXT,account_name TEXT,from_account_sync_id TEXT,from_account_name TEXT,to_account_sync_id TEXT,to_account_name TEXT,tags_csv TEXT,tag_sync_ids_json TEXT,attachments_json TEXT,tx_index INTEGER DEFAULT 0,created_by_user_id TEXT,last_edited_by_user_id TEXT,source_change_id INTEGER DEFAULT 0,exclude_from_stats INTEGER DEFAULT 0,exclude_from_budget INTEGER DEFAULT 0,currency_code TEXT,native_amount REAL,created_at TEXT,created_by TEXT,updated_at TEXT,PRIMARY KEY (ledger_id,sync_id));
     CREATE TABLE read_budget_projection (ledger_id TEXT,sync_id TEXT,user_id TEXT,budget_type TEXT,category_sync_id TEXT,amount REAL,period TEXT,start_day INTEGER,enabled INTEGER,source_change_id INTEGER DEFAULT 0);
+    CREATE TABLE exchange_rate_cache (base_currency TEXT PRIMARY KEY,rate_date TEXT,source TEXT,payload_json TEXT,fetched_at TEXT);
+    CREATE TABLE user_exchange_rate_projection (user_id TEXT,sync_id TEXT,base_currency TEXT,quote_currency TEXT,rate TEXT,updated_at TEXT,source_change_id INTEGER DEFAULT 0);
     INSERT INTO users VALUES ('user-1','rollup@example.com');
     INSERT INTO ledgers (id,user_id,external_id,name,currency,month_start_day,created_at) VALUES ('ledger-1','user-1','ledger-1','Rollup','CNY',1,'2026-01-01T00:00:00Z');
     INSERT INTO ledger_members VALUES ('ledger-1','user-1','owner','2026-01-01T00:00:00Z');
@@ -37,6 +40,7 @@ beforeEach(() => {
   app = new Hono();
   app.use('*', async (c, next) => { c.set('userId', 'user-1'); await next(); });
   app.route('/api/v1/read', readRouter); app.route('/api/v1', workspaceRouter); app.route('/api/v1/export', csvRouter);
+  app.route('/api/v1/read/summary', summaryRouter);
 });
 
 afterEach(() => sqlite.close());
@@ -67,6 +71,33 @@ describe('category parent rollup', () => {
       { category_name:'餐饮', total:35, tx_count:3 },
       { category_name:'交通', total:7, tx_count:1 },
     ]);
+  });
+
+  it('converts legacy foreign rows and never falls back to 1:1', async () => {
+    const now = new Date().toISOString();
+    sqlite.prepare(`INSERT INTO exchange_rate_cache VALUES ('CNY','2026-11-25','test',?,'2026-11-25T00:00:00Z')`)
+      .run(JSON.stringify({ USD: 0.125 }));
+    const insert = sqlite.prepare(`INSERT INTO read_tx_projection
+      (ledger_id,sync_id,user_id,tx_type,amount,happened_at,category_sync_id,category_name,category_kind,source_change_id,exclude_from_stats,exclude_from_budget,currency_code,native_amount,created_at,updated_at)
+      VALUES ('ledger-1',?,'user-1','expense',?,?, 'travel','交通','expense',?,0,0,?,?,?,?)`);
+    insert.run('tx-usd-legacy', 10, now, 10, 'USD', null, now, now);
+    insert.run('tx-usd-snapshot', 10, now, 11, 'USD', 70, now, now);
+    insert.run('tx-jpy-missing', 1000, now, 12, 'JPY', null, now, now);
+
+    const analytics = await json<{
+      summary:{expense_total:number;transaction_count:number};
+      category_ranks:Array<{category_name:string;total:number;tx_count:number}>;
+      currency:string;missing_currencies:string[];
+    }>('/api/v1/analytics?ledger_id=ledger-1&scope=all&metric=expense');
+    expect(analytics.summary).toMatchObject({ expense_total:192, transaction_count:7 });
+    expect(analytics.category_ranks.find((row) => row.category_name === '交通'))
+      .toEqual({ category_name:'交通', total:157, tx_count:4 });
+    expect(analytics.currency).toBe('CNY');
+    expect(analytics.missing_currencies).toEqual(['JPY']);
+
+    const summary = await json<{expense_total:number;missing_currencies:string[]}>('/api/v1/read/summary?ledger_id=ledger-1');
+    expect(summary.expense_total).toBe(192);
+    expect(summary.missing_currencies).toEqual(['JPY']);
   });
 
   it('uses the same parent subtree for both budget endpoints', async () => {
