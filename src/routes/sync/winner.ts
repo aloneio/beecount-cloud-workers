@@ -84,7 +84,7 @@ export async function mergeLedgerProjectionRow(
       .prepare(
         `SELECT sync_id, tx_type, amount, happened_at, note, category_sync_id, category_name, category_kind,
                 account_sync_id, account_name, from_account_sync_id, from_account_name,
-                to_account_sync_id, to_account_name, tags_csv, tag_sync_ids_json, attachments_json,
+                to_account_sync_id, to_account_name, transfer_to_amount, tags_csv, tag_sync_ids_json, attachments_json,
                 tx_index, created_by_user_id, last_edited_by_user_id,
                 exclude_from_stats, exclude_from_budget, currency_code, native_amount
          FROM read_tx_projection WHERE ledger_id = ? AND sync_id = ?`
@@ -107,6 +107,7 @@ export async function mergeLedgerProjectionRow(
       fromAccountName: row.from_account_name,
       toAccountId: row.to_account_sync_id,
       toAccountName: row.to_account_name,
+      transferToAmount: row.transfer_to_amount,
       tags: row.tags_csv,
       tagIds: jsonParseSafe(row.tag_sync_ids_json as string | null),
       attachments: jsonParseSafe(row.attachments_json as string | null),

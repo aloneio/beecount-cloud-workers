@@ -6,6 +6,7 @@ import { serverLogger } from '../lib/logger';
 import { z } from 'zod';
 import { zValidator } from '@hono/zod-validator';
 import { DEFAULT_AI_CONFIG } from '../lib/defaults';
+import { hashPassword, verifyPassword } from '../auth';
 import { uploadToStorage, downloadFromStorage, deleteFromStorage } from '../lib/storage-adapter';
 import { resolveApiPrefix } from '../lib/api-prefix';
 import { httpError } from '../lib/http-error';
@@ -206,6 +207,29 @@ profileRouter.patch('/me', zValidator('json', ProfilePatchSchema, (result, c) =>
 });
 
 // POST /me/change-password
+profileRouter.post('/me/change-password', zValidator('json', z.object({
+  current_password: z.string(),
+  new_password: z.string().min(8),
+})), async (c) => {
+  const userId = c.get('userId');
+  const db = c.env.DB;
+  const { current_password, new_password } = c.req.valid('json');
+  const user = await db.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(userId)
+    .first<{ password_hash: string }>();
+  if (!user) return httpError(c, 404, 'User not found');
+  if (!await verifyPassword(user.password_hash, current_password)) {
+    return httpError(c, 401, 'Invalid current password');
+  }
+
+  const passwordHash = await hashPassword(new_password);
+  await db.batch([
+    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(passwordHash, userId),
+    db.prepare('UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+      .bind(nowUtc(), userId),
+  ]);
+  return c.json({ success: true });
+});
 
 const ALLOWED_MIME: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 const FILE_EXT_MIME: Record<string, string> = { 'jpg': 'jpg', 'jpeg': 'jpg', 'png': 'png', 'webp': 'webp' };

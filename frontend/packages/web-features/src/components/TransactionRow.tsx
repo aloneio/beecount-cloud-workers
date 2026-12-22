@@ -3,7 +3,7 @@ import { useT } from '@beecount/ui'
 
 import { CategoryIcon } from './CategoryIcon'
 import { TagChip } from './TagChip'
-import { currencySymbol } from '../lib/currencies'
+import { currencySymbol, isForeignTx, transactionBaseConversion } from '../lib/currencies'
 import { composeTransactionRowTitle, type NoteDisplayMode } from '../lib/transactionRowTitle'
 import { formatTransactionTime } from '../lib/transactionTime'
 
@@ -102,12 +102,9 @@ export function TransactionRow({
   const transferIn = Boolean(currentAccountId && row.to_account_id === currentAccountId)
   const sign = row.tx_type === 'expense' ? '-' : row.tx_type === 'income' ? '+'
     : transferOut !== transferIn ? (transferOut ? '-' : '+') : ''
-  // 交易级多币种:折算快照存在且 ≠ 原币值 → 外币交易,金额旁标币种 + ≈ 折算行。
-  // 同币种交易 native === amount 恒成立,自然不显示;无需引入账本本位币 prop。
-  const isForeignCurrency =
-    !!row.currency_code &&
-    row.native_amount != null &&
-    row.native_amount !== row.amount
+  // 外币身份由交易币种相对账本本位币决定；快照缺失不应隐藏原币种。
+  const isForeignCurrency = isForeignTx(row)
+  const conversion = transactionBaseConversion(row)
   const categoryText = row.category_name || (row.tx_type === 'transfer' ? t('enum.txType.transfer') : '-')
   const rowTitle = composeTransactionRowTitle({
     mode: noteDisplayMode,
@@ -329,14 +326,14 @@ export function TransactionRow({
           {showCreator ? (
             <CreatorEditorChip row={row} currentUserId={currentUserId} t={t} />
           ) : null}
-          {isForeignCurrency ? (
+          {conversion ? (
             <span
               className={`font-mono tabular-nums text-muted-foreground ${
                 isCompact ? 'text-[11px]' : 'text-xs'
               }`}
-              title={t('transactions.convertedToBase')}
+              title={t(conversion.estimated ? 'transactions.estimatedConversionHelp' : 'transactions.convertedToBase')}
             >
-              ≈{(row.native_amount as number).toLocaleString('zh-CN', {
+              ≈{conversion.amount.toLocaleString('zh-CN', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2
               })}

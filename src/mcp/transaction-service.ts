@@ -189,7 +189,7 @@ export async function buildCurrencyFields(
   currencyArg: string | null | undefined,
   amount: number,
   env?: Record<string, unknown> | null,
-): Promise<{ currency_code?: string; native_amount?: number }> {
+): Promise<{ currency_code?: string; native_amount?: number | null }> {
   const base = (ledgerBase || 'CNY').trim().toUpperCase();
   const cc = ((currencyArg || accountCurrency || base) || 'CNY').trim().toUpperCase();
   if (cc === base) return {};
@@ -208,16 +208,17 @@ export async function buildCurrencyFields(
         const payload = JSON.parse(cache.payload_json) as Record<string, string>;
         const raw = payload[cc] ?? payload[cc.toLowerCase()];
         const x = parseFloat(raw ?? '');
-        native = x > 0 ? amount / x : amount;
-      } catch { native = amount; }
+        native = x > 0 ? amount / x : null;
+      } catch { native = null; }
     } else {
       // 对齐上游：无缓存时走取价链（配置上游 → jsDelivr 镜像 → frankfurter），
       // 不再静默按 1:1 折算
       const snap = await getRateSnapshot(db, base, env);
       const x = snap?.rates?.[cc] ?? 0;
-      native = x > 0 ? amount / x : amount;
+      native = x > 0 ? amount / x : null;
     }
   }
+  // A missing quote must remain an explicit missing snapshot, never a 1:1 base-currency fabrication.
   return { currency_code: cc, native_amount: native };
 }
 

@@ -642,6 +642,7 @@ export async function initializeDatabase(db: D1Database): Promise<void> {
         from_account_name TEXT,
         to_account_sync_id TEXT,
         to_account_name TEXT,
+        transfer_to_amount REAL,
         tags_csv TEXT,
         tag_sync_ids_json TEXT,
         attachments_json TEXT,
@@ -664,6 +665,7 @@ export async function initializeDatabase(db: D1Database): Promise<void> {
     // Migrate: add currency_code/native_amount for multi-currency (0018)
     await safeAddColumn('read_tx_projection', 'currency_code', 'TEXT');
     await safeAddColumn('read_tx_projection', 'native_amount', 'REAL');
+    await safeAddColumn('read_tx_projection', 'transfer_to_amount', 'REAL');
     // v7（上游 alembic/0027）：挂起的附件 GC 候选与到期时间
     await safeAddColumn('read_tx_projection', 'pending_attachment_gc_json', 'TEXT');
     await safeAddColumn('read_tx_projection', 'attachment_gc_after', 'TEXT');

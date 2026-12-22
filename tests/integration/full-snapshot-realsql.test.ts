@@ -24,6 +24,7 @@ beforeEach(async () => {
       updated_by_user_id TEXT, updated_by_device_id TEXT, scope TEXT
     );
     CREATE TABLE read_tx_projection (
+      transfer_to_amount REAL,
       ledger_id TEXT NOT NULL, sync_id TEXT NOT NULL, user_id TEXT NOT NULL, tx_type TEXT NOT NULL, amount REAL DEFAULT 0,
       happened_at TEXT NOT NULL, note TEXT,
       category_sync_id TEXT, category_name TEXT, category_kind TEXT,

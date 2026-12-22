@@ -21,6 +21,7 @@ const TABLES = `
     ledger_id TEXT, user_id TEXT, role TEXT, PRIMARY KEY (ledger_id, user_id)
   );
   CREATE TABLE read_tx_projection (
+    transfer_to_amount REAL,
       pending_attachment_gc_json TEXT, attachment_gc_after TEXT,
     ledger_id TEXT, sync_id TEXT, user_id TEXT, tx_type TEXT, amount REAL DEFAULT 0,
     happened_at TEXT, note TEXT, category_sync_id TEXT, category_name TEXT,

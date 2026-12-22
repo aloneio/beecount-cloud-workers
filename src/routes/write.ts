@@ -29,6 +29,7 @@
 import { Hono } from 'hono';
 
 import { normalizeTransactionAccounts } from '../lib/transaction-normalization';
+import { resolveTransactionCategory } from '../lib/transfer-category';
 import { newSyncId } from '../lib/sync-id';
 import { resolveCategoryParent } from '../lib/category-parent';
 import { serverLogger } from '../lib/logger';
@@ -275,6 +276,8 @@ const WriteTransactionCreateSchema = WriteBaseSchema.extend({
   account_id: z.string().nullable().optional(),
   from_account_id: z.string().nullable().optional(),
   to_account_id: z.string().nullable().optional(),
+  transfer_to_amount: z.number().nullable().optional(),
+  transferToAmount: z.number().nullable().optional(),
   tags: z.union([z.string(), z.array(z.string())]).nullable().optional(),
   tag_ids: z.array(z.string()).nullable().optional(),
   attachments: z.array(z.record(z.any())).nullable().optional(),
@@ -301,6 +304,8 @@ const WriteTransactionUpdateSchema = WriteBaseSchema.extend({
   account_id: z.string().nullable().optional(),
   from_account_id: z.string().nullable().optional(),
   to_account_id: z.string().nullable().optional(),
+  transfer_to_amount: z.number().nullable().optional(),
+  transferToAmount: z.number().nullable().optional(),
   tags: z.union([z.string(), z.array(z.string())]).nullable().optional(),
   tag_ids: z.array(z.string()).nullable().optional(),
   attachments: z.array(z.record(z.any())).nullable().optional(),
@@ -608,21 +613,19 @@ writeRouter.patch('/ledgers/:ledgerId/meta', zValidator('json', WriteLedgerMetaU
 
   // 查找账本
   const ledger = await db
-    .prepare('SELECT id, external_id FROM ledgers WHERE user_id = ? AND external_id = ?')
+    .prepare('SELECT id, external_id, name, currency, month_start_day FROM ledgers WHERE user_id = ? AND external_id = ?')
     .bind(userId, ledgerId)
-    .first<{ id: string; external_id: string }>();
+    .first<{ id: string; external_id: string; name: string; currency: string; month_start_day: number }>();
 
   if (!ledger) {
     return httpError(c, 404, 'Ledger not found');
   }
 
-  const syncId = randomUUID();
-
   // 获取现有 payload
   const latestChange = await db
     .prepare(
       `SELECT payload_json FROM sync_changes
-       WHERE ledger_id = ? AND entity_type = 'ledger_snapshot'
+       WHERE ledger_id = ? AND entity_type = 'ledger'
        ORDER BY change_id DESC LIMIT 1`
     )
     .bind(ledger.id)
@@ -634,9 +637,9 @@ writeRouter.patch('/ledgers/:ledgerId/meta', zValidator('json', WriteLedgerMetaU
 
   const newPayload = {
     ...existingPayload,
-    ...(req.ledger_name !== undefined && { ledgerName: req.ledger_name }),
-    ...(req.currency !== undefined && { currency: req.currency }),
-    ...(req.month_start_day !== undefined && { monthStartDay: req.month_start_day }),
+    ledgerName: req.ledger_name ?? ledger.name,
+    currency: req.currency ?? ledger.currency,
+    monthStartDay: req.month_start_day ?? ledger.month_start_day,
   };
 
   await db.batch([
@@ -657,9 +660,9 @@ writeRouter.patch('/ledgers/:ledgerId/meta', zValidator('json', WriteLedgerMetaU
     db.prepare(
       `UPDATE ledgers SET name = ?, currency = ?, month_start_day = ? WHERE id = ?`
     ).bind(
-      req.ledger_name ?? ledger.external_id,
-      req.currency ?? 'CNY',
-      req.month_start_day ?? 1,
+      req.ledger_name ?? ledger.name,
+      req.currency ?? ledger.currency,
+      req.month_start_day ?? ledger.month_start_day,
       ledger.id,
     ),
   ]);
@@ -669,10 +672,13 @@ writeRouter.patch('/ledgers/:ledgerId/meta', zValidator('json', WriteLedgerMetaU
     details: { name: req.ledger_name, currency: req.currency },
   });
 
+  const newChangeId = await db.prepare('SELECT MAX(change_id) AS id FROM sync_changes WHERE ledger_id = ?')
+    .bind(ledger.id)
+    .first<{ id: number | null }>();
   return c.json({
     ledger_id: ledgerId,
-    base_change_id: 0,
-    new_change_id: 0,
+    base_change_id: req.base_change_id,
+    new_change_id: newChangeId?.id ?? 0,
     server_timestamp: serverNow,
     idempotency_replayed: false,
     entity_id: ledger.id,
@@ -891,21 +897,27 @@ writeRouter.post('/ledgers/:ledgerId/transactions', zValidator('json', WriteTran
   }
 
   const syncId = newSyncId('tx');
+  const resolvedCategory = await resolveTransactionCategory(db, userId, req.tx_type, {
+    categoryId: req.category_id ?? null,
+    categoryName: req.category_name ?? null,
+    categoryKind: req.category_kind ?? null,
+  });
   const payload: Record<string, unknown> = {
     syncId: syncId,
     type: req.tx_type,
     amount: req.amount,
     happenedAt: req.happened_at ? new Date(req.happened_at as string).toISOString() : new Date().toISOString(),
     note: req.note ?? null,
-    categoryId: req.category_id ?? null,
-    categoryName: req.category_name ?? null,
-    categoryKind: req.category_kind ?? null,
+    categoryId: resolvedCategory.categoryId,
+    categoryName: resolvedCategory.categoryName,
+    categoryKind: resolvedCategory.categoryKind,
     accountId: req.account_id ?? null,
     accountName: req.account_name ?? null,
     fromAccountId: req.from_account_id ?? null,
     fromAccountName: req.from_account_name ?? null,
     toAccountId: req.to_account_id ?? null,
     toAccountName: req.to_account_name ?? null,
+    transferToAmount: req.transfer_to_amount ?? req.transferToAmount ?? null,
     tags: req.tags ?? '',
     tagIds: req.tag_ids ?? [],
     attachments: req.attachments ?? null,
@@ -981,19 +993,20 @@ writeRouter.post('/ledgers/:ledgerId/transactions', zValidator('json', WriteTran
           category_sync_id, category_name, category_kind,
           account_sync_id, account_name,
           from_account_sync_id, from_account_name,
-          to_account_sync_id, to_account_name,
+          to_account_sync_id, to_account_name, transfer_to_amount,
           tags_csv, tag_sync_ids_json, attachments_json, tx_index, source_change_id,
           exclude_from_stats, exclude_from_budget,
           created_by_user_id, last_edited_by_user_id,
           currency_code, native_amount)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_insert_rowid()),
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_insert_rowid()),
          ?, ?, ?, ?, ?, ?)`
       ).bind(
         ledger.id, syncId, userId, req.tx_type, req.amount, happenedAt,
-        req.note ?? null, req.category_id ?? null, req.category_name ?? null, req.category_kind ?? null,
+        req.note ?? null, resolvedCategory.categoryId, resolvedCategory.categoryName, resolvedCategory.categoryKind,
         txAccountCols.account_sync_id, txAccountCols.account_name,
         txAccountCols.from_account_sync_id, txAccountCols.from_account_name,
         txAccountCols.to_account_sync_id, txAccountCols.to_account_name,
+        req.tx_type === 'transfer' ? req.transfer_to_amount ?? req.transferToAmount ?? null : null,
         resolvedTagsCsv, req.tag_ids ? safeJsonStringify(req.tag_ids) : null,
         req.attachments ? safeJsonStringify(req.attachments) : null, 0,
         // 对齐上游 WriteTransactionCreateRequest（缺省 False）；列是 NOT NULL，缺省不能绑 NULL
@@ -1462,6 +1475,8 @@ writeRouter.patch('/ledgers/:ledgerId/transactions/:id', zValidator('json', Writ
   if (req.account_id !== undefined) newPayload.accountId = req.account_id;
   if (req.from_account_id !== undefined) newPayload.fromAccountId = req.from_account_id;
   if (req.to_account_id !== undefined) newPayload.toAccountId = req.to_account_id;
+  if (req.transfer_to_amount !== undefined) newPayload.transferToAmount = req.transfer_to_amount;
+  if (req.transferToAmount !== undefined) newPayload.transferToAmount = req.transferToAmount;
   if (req.tags !== undefined) {
     const rawTags = typeof req.tags === 'string' ? req.tags : Array.isArray(req.tags) ? req.tags.join(',') : null;
     newPayload.tags = await resolveTagsCsv(db, rawTags, req.tag_ids ?? null);
@@ -1497,6 +1512,15 @@ writeRouter.patch('/ledgers/:ledgerId/transactions/:id', zValidator('json', Writ
     }
   }
 
+  const resolvedCategory = await resolveTransactionCategory(db, userId, String(newPayload.type), {
+    categoryId: nullOr(newPayload.categoryId) as string | null,
+    categoryName: nullOr(newPayload.categoryName) as string | null,
+    categoryKind: nullOr(newPayload.categoryKind) as string | null,
+  });
+  newPayload.categoryId = resolvedCategory.categoryId;
+  newPayload.categoryName = resolvedCategory.categoryName;
+  newPayload.categoryKind = resolvedCategory.categoryKind;
+
   // 更新操作者（与原版对齐）
   newPayload.updatedByUserId = userId;
 
@@ -1514,7 +1538,7 @@ writeRouter.patch('/ledgers/:ledgerId/transactions/:id', zValidator('json', Writ
        category_sync_id = ?, category_name = ?, category_kind = ?,
        account_sync_id = ?, account_name = ?,
        from_account_sync_id = ?, from_account_name = ?,
-       to_account_sync_id = ?, to_account_name = ?,
+       to_account_sync_id = ?, to_account_name = ?, transfer_to_amount = ?,
        tags_csv = ?, tag_sync_ids_json = ?, attachments_json = ?,
        currency_code = ?, native_amount = ?,
        exclude_from_stats = ?, exclude_from_budget = ?,
@@ -1527,6 +1551,7 @@ writeRouter.patch('/ledgers/:ledgerId/transactions/:id', zValidator('json', Writ
         nullOr(newPayload.accountId), nullOr(newPayload.accountName),
         nullOr(newPayload.fromAccountId), nullOr(newPayload.fromAccountName),
         nullOr(newPayload.toAccountId), nullOr(newPayload.toAccountName),
+        newPayload.type === 'transfer' ? newPayload.transferToAmount ?? null : null,
         newPayload.tags ? (Array.isArray(newPayload.tags) ? newPayload.tags.join(',') : newPayload.tags) : null, newPayload.tagIds ? safeJsonStringify(newPayload.tagIds) : null,
         newPayload.attachments ? safeJsonStringify(newPayload.attachments) : null,
         newPayload.currencyCode ?? null, newPayload.nativeAmount ?? null,

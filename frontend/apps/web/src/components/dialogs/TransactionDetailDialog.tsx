@@ -9,7 +9,7 @@ import {
   DialogTitle,
   useT,
 } from '@beecount/ui'
-import { buildTagColorMap, formatTransactionTime, TagChip } from '@beecount/web-features'
+import { buildTagColorMap, formatTransactionTime, isForeignTx, TagChip, transactionBaseConversion } from '@beecount/web-features'
 import { Calendar, ChevronLeft, ChevronRight, Edit3, Hash, ImageOff, Tag, User, Wallet, X } from 'lucide-react'
 
 import { useAttachmentPreview } from '../../context/AttachmentPreviewContext'
@@ -49,6 +49,8 @@ export function TransactionDetailDialog({
   const tagColorByName = useMemo(() => buildTagColorMap(tags), [tags])
 
   const open = Boolean(tx)
+  const isForeignCurrency = tx ? isForeignTx(tx) : false
+  const conversion = tx ? transactionBaseConversion(tx) : null
   const sign = tx?.tx_type === 'expense'
       ? '−'
       : tx?.tx_type === 'income'
@@ -96,19 +98,19 @@ export function TransactionDetailDialog({
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}
-                {tx.currency_code && tx.native_amount != null && tx.native_amount !== tx.amount ? (
+                {isForeignCurrency ? (
                   <span className="ml-2 align-middle text-sm font-medium text-muted-foreground">
                     {tx.currency_code}
                   </span>
                 ) : null}
               </span>
-              {/* 交易级多币种:外币交易显示折账本本位币快照(记账时汇率) */}
-              {tx.currency_code && tx.native_amount != null && tx.native_amount !== tx.amount ? (
+              {/* 保存的快照与只读参考折算分开呈现。 */}
+              {conversion ? (
                 <span
                   className="text-sm tabular-nums text-muted-foreground"
-                  title={t('transactions.convertedToBase')}
+                  title={t(conversion.estimated ? 'transactions.estimatedConversionHelp' : 'transactions.convertedToBase')}
                 >
-                  ≈ {tx.native_amount.toLocaleString('zh-CN', {
+                  ≈ {conversion.amount.toLocaleString('zh-CN', {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
                   })}

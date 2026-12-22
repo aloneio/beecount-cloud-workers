@@ -15,6 +15,7 @@
 import { Hono } from 'hono';
 import { httpError, validationError } from '../lib/http-error';
 import { roundCurrencyAmount } from '../lib/money';
+import { reportingAmounts, summarizeUnconverted } from '../lib/reporting-currency';
 
 
 function nowUtc(): string {
@@ -79,38 +80,53 @@ summaryRouter.get('/', async (c) => {
     return httpError(c, 404, 'Ledger not found');
   }
 
-  // 对齐上游 _projection_totals(_shared.py:429):
-  // tx_count/latest 不过滤标记笔;income/expense 排除 exclude_from_stats;
-  // balance 用全部收支差(native_amount 回退 amount,「余额=钱的位置」口径)
-  const stats = await db
+  // 缺失外币快照时，仅按可追溯汇率做只读折算；无汇率时不以 1:1 计入本位币。
+  const rows = await db
     .prepare(
-      `SELECT
-         COUNT(*) as tx_count,
-         COALESCE(SUM(CASE WHEN tx_type = 'income' AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false) THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as income_total,
-         COALESCE(SUM(CASE WHEN tx_type = 'expense' AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false) THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as expense_total,
-         COALESCE(SUM(CASE WHEN tx_type = 'income' THEN COALESCE(native_amount, amount) WHEN tx_type = 'expense' THEN -COALESCE(native_amount, amount) ELSE 0 END), 0) as balance_all,
-         MAX(happened_at) as last_tx_at
-       FROM read_tx_projection
-       WHERE ledger_id = ?`
+      `SELECT tx_type, amount, native_amount, currency_code, happened_at, exclude_from_stats
+       FROM read_tx_projection WHERE ledger_id = ?`
     )
     .bind(ledger.id)
-    .first<{
-      tx_count: number;
-      income_total: number;
-      expense_total: number;
-      balance_all: number;
-      last_tx_at: string | null;
+    .all<{
+      tx_type: string;
+      amount: number;
+      native_amount: number | null;
+      currency_code: string | null;
+      happened_at: string;
+      exclude_from_stats: number | boolean | null;
     }>();
+  const baseCurrency = (ledger.currency || 'CNY').toUpperCase();
+  const reportingRows = rows.results
+    .filter((row) => row.tx_type === 'income' || row.tx_type === 'expense')
+    .map((row) => ({ ...row, ledger_currency: baseCurrency }));
+  const { amounts, missing } = await reportingAmounts(db, userId, reportingRows, baseCurrency);
+  const unconverted = summarizeUnconverted(reportingRows, amounts, baseCurrency);
+  let incomeTotal = 0;
+  let expenseTotal = 0;
+  let balanceAll = 0;
+  for (const [index, row] of reportingRows.entries()) {
+    const amount = amounts[index];
+    if (amount == null) continue;
+    if (row.tx_type === 'income') {
+      balanceAll += amount;
+      if (!row.exclude_from_stats) incomeTotal += amount;
+    }
+    if (row.tx_type === 'expense') {
+      balanceAll -= amount;
+      if (!row.exclude_from_stats) expenseTotal += amount;
+    }
+  }
 
   return c.json({
     ledger_id: ledger.external_id,
-    transaction_count: stats?.tx_count ?? 0,
-    // 尾差修整(issue #165)：SQLite REAL SUM 直出会有分以下尾差，
-    // 按账本币种精度舍入并归一负零（对齐原版 summary.py）。
-    income_total: roundCurrencyAmount(stats?.income_total ?? 0, ledger.currency),
-    expense_total: roundCurrencyAmount(stats?.expense_total ?? 0, ledger.currency),
-    balance: roundCurrencyAmount(stats?.balance_all ?? 0, ledger.currency),
-    latest_happened_at: stats?.last_tx_at ?? null,
+    transaction_count: rows.results.length,
+    income_total: roundCurrencyAmount(incomeTotal, ledger.currency),
+    expense_total: roundCurrencyAmount(expenseTotal, ledger.currency),
+    balance: roundCurrencyAmount(balanceAll, ledger.currency),
+    latest_happened_at: rows.results.map((row) => row.happened_at).sort().at(-1) ?? null,
+    currency: baseCurrency,
+    missing_currencies: [...new Set([...missing, ...unconverted.map((row) => row.currency)])].sort(),
+    unconverted,
   });
 });
 

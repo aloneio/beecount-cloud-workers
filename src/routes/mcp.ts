@@ -204,7 +204,7 @@ export async function isLedgerDeleted(db: D1Database, ledgerId: string): Promise
 }
 
 // 多币种折算（原版 _build_currency_fields）：currency 参数 > 账户币种 > 账本本位币
-async function buildCurrencyFields(db: D1Database, userId: string, ledgerBase: string, accountCurrency: string | null | undefined, currencyArg: string | null | undefined, amount: number): Promise<{ currency_code?: string; native_amount?: number; }> {
+async function buildCurrencyFields(db: D1Database, userId: string, ledgerBase: string, accountCurrency: string | null | undefined, currencyArg: string | null | undefined, amount: number): Promise<{ currency_code?: string; native_amount?: number | null; }> {
   const base = (ledgerBase || 'CNY').trim().toUpperCase();
   const cc = ((currencyArg || accountCurrency || base) || 'CNY').trim().toUpperCase();
   if (cc === base) return {};
@@ -222,10 +222,10 @@ async function buildCurrencyFields(db: D1Database, userId: string, ledgerBase: s
         const payload = JSON.parse(cache.payload_json) as Record<string, string>;
         const raw = payload[cc] ?? payload[cc.toLowerCase()];
         const x = parseFloat(raw ?? '');
-        native = x > 0 ? amount / x : amount;
-      } catch { native = amount; }
+        native = x > 0 ? amount / x : null;
+      } catch { native = null; }
     } else {
-      native = amount;
+      native = null;
     }
   }
   return { currency_code: cc, native_amount: native };
@@ -405,10 +405,11 @@ async function resolveCloudTzOffset(
   const fromEnv = parseTimeZoneArg((env as Record<string, unknown>).SCHEDULER_TIMEZONE as string | undefined ?? env.CLOUD_TIMEZONE ?? env.TZ ?? null);
   if (fromEnv !== null) return fromEnv;
   try {
-    const row = await db.prepare('SELECT value FROM system_settings WHERE key = ?')
-      .bind('timezone_offset').first<{ value: string | number }>();
-    if (row && row.value !== null && row.value !== undefined) {
-      const n = Number(row.value);
+    const row = await db.prepare('SELECT timezone_offset FROM system_settings WHERE id = ?')
+      .bind('default').first<{ timezone_offset: string | number | null }>();
+    const rawOffset = row?.timezone_offset;
+    if (rawOffset !== null && rawOffset !== undefined) {
+      const n = Number(rawOffset);
       if (Number.isFinite(n)) return -n; // 存储为 getTimezoneOffset()（UTC+8 = -480）
     }
   } catch {

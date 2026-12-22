@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { Hono } from 'hono'
 import writeRouter from '../../src/routes/write'
-import workspaceRouter from '../../src/routes/workspace'
+import { workspaceLedgerRouter } from '../../src/routes/workspace'
 import { initializeDatabase } from '../../src/db/schema'
 import { createRealDb } from '../helpers/realsql-db'
 
@@ -24,7 +24,7 @@ beforeEach(async () => {
   app = new Hono<{ Bindings: { DB: D1Database }; Variables: { userId: string } }>()
   app.use('*', async (c, next) => { c.set('userId', 'owner'); await next() })
   app.route('/api/v1/write', writeRouter)
-  app.route('/api/v1/read/workspace', workspaceRouter)
+  app.route('/api/v1', workspaceLedgerRouter)
 })
 
 afterEach(() => sqlite.close())
@@ -46,7 +46,7 @@ describe('ledger state transitions on real SQLite', () => {
   })
 
   it('ownership transfer keeps both membership rows coherent', async () => {
-    const res = await app.request('/api/v1/read/workspace/ledgers/ledger-ext/transfer', {
+    const res = await app.request('/api/v1/ledgers/ledger-ext/transfer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_user_id: 'member' }),
@@ -60,7 +60,7 @@ describe('ledger state transitions on real SQLite', () => {
 
   it('rolls back ownership transfer if any membership update fails', async () => {
     sqlite.exec("CREATE TRIGGER fail_new_owner BEFORE UPDATE OF role ON ledger_members WHEN NEW.user_id='member' AND NEW.role='owner' BEGIN SELECT RAISE(ABORT, 'role failed'); END")
-    const res = await app.request('/api/v1/read/workspace/ledgers/ledger-ext/transfer', {
+    const res = await app.request('/api/v1/ledgers/ledger-ext/transfer', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ target_user_id: 'member' }),

@@ -10,6 +10,11 @@ import {
   type Bindings, type SyncDeviceVersionRow, type Variables,
 } from './shared';
 import { buildWinner, isoUtcOrOriginal, normalizeWinnerAccounts } from './winner';
+import {
+  accountPayloadForMobile,
+  loadMobileAccountStates,
+  markMobileAccountBalanceCompat,
+} from './mobile-account-balance';
 import { httpError, validationError } from '../../lib/http-error';
 
 export const snapshotRouter = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -122,16 +127,28 @@ snapshotRouter.get('/pull', async (c) => {
       params.push(ledgerId);
     }
 
-    // 与原版对齐：普通增量拉取过滤设备自身变更（依赖 WS 推送获取实时更新）；
-    // 冷恢复/重建（restoring）必须返回本设备历史（上游 e2a1ed4 / #124）。
-    // SQLite 三值逻辑：NULL != ? 结果为 NULL（视为 false），会把
-    // updated_by_device_id IS NULL 的变更（web 端/恢复/导入创建）误过滤掉，
-    // 导致 app 拉不到这些交易。必须显式放行 NULL。
+    // A device with an existing server cursor receives normal incremental
+    // filtering. Without one, replay the history so a client resuming from an
+    // explicit cursor cannot lose its own un-applied page.
+    let filterOwnDeviceChanges = false;
     if (deviceId && !restoring) {
-      query += ' AND (c.updated_by_device_id IS NULL OR c.updated_by_device_id != ?)';
-      params.push(deviceId);
+      try {
+        const cursor = await db.prepare(
+          `SELECT 1 FROM sync_cursors
+           WHERE user_id = ? AND device_id = ?
+             AND ledger_external_id != '__mobile_account_balance_compat_v1__'
+           LIMIT 1`,
+        ).bind(userId, deviceId).first();
+        filterOwnDeviceChanges = Boolean(cursor);
+      } catch (error) {
+        if (!/no such table/i.test((error as Error).message)) throw error;
+      }
     }
-    
+    if (filterOwnDeviceChanges) {
+      query += ' AND (c.updated_by_device_id IS NULL OR c.updated_by_device_id != ?)';
+      params.push(deviceId as string);
+    }
+
     query += ' ORDER BY c.change_id ASC LIMIT ?';
     params.push(limit + 1);
 
@@ -164,6 +181,61 @@ snapshotRouter.get('/pull', async (c) => {
       await enrichTxPayloadsWithUserIds(db, limitedResults);
     } catch (err) {
       serverLogger.error('src.routers.sync', '[SYNC] /sync/pull enrichTxPayloads error (non-fatal):', err);
+    }
+
+    // Mobile applies transfer destinations with amount rather than
+    // transferToAmount, and valuation-only accounts treat initialBalance as the
+    // current valuation. Keep canonical projections unchanged and compensate
+    // only in the synchronization response.
+    const hasAccountChange = limitedResults.some((row) => row.entity_type === 'account' && row.action === 'upsert');
+    const hasTransactionChange = limitedResults.some((row) => row.entity_type === 'transaction');
+    let accountBalanceCompatApplied = false;
+    if (deviceId && (hasAccountChange || hasTransactionChange)) {
+      let mobileStates;
+      try {
+        mobileStates = await loadMobileAccountStates(db, userId);
+      } catch (error) {
+        // Older partial schemas cannot calculate the optional mobile balance
+        // compensation; preserve the ordinary sync response instead.
+        if (!/no such table|no such column/i.test((error as Error).message)) throw error;
+        serverLogger.info('src.routers.sync', '[SYNC] mobile account compatibility skipped:', (error as Error).message);
+        mobileStates = new Map();
+      }
+      if (mobileStates.size > 0) {
+        for (const row of limitedResults) {
+          if (row.entity_type !== 'account' || row.action !== 'upsert') continue;
+          const state = mobileStates.get(row.entity_sync_id);
+          if (!state) continue;
+          row.payload_json = JSON.stringify(accountPayloadForMobile(state));
+          accountBalanceCompatApplied = true;
+        }
+        if (hasTransactionChange) {
+          const refreshed = new Set(
+            limitedResults
+              .filter((row) => row.entity_type === 'account' && row.action === 'upsert')
+              .map((row) => row.entity_sync_id),
+          );
+          const updatedAt = limitedResults.at(-1)?.updated_at ?? new Date().toISOString();
+          for (const state of mobileStates.values()) {
+            if (refreshed.has(state.sync_id)) continue;
+            limitedResults.push({
+              change_id: serverCursor,
+              entity_type: 'account',
+              entity_sync_id: state.sync_id,
+              action: 'upsert',
+              payload_json: JSON.stringify(accountPayloadForMobile(state)),
+              updated_at: updatedAt,
+              ledger_id: null,
+              updated_by_device_id: null,
+              scope: 'user',
+            });
+          }
+          accountBalanceCompatApplied = true;
+        }
+      }
+    }
+    if (deviceId && accountBalanceCompatApplied) {
+      await markMobileAccountBalanceCompat(db, userId, deviceId);
     }
 
     const resultTypeCounts: Record<string, number> = {};
@@ -209,7 +281,9 @@ snapshotRouter.get('/pull', async (c) => {
           action: c.action,
           payload,
           updated_at: c.updated_at,
-          updated_by_device_id: c.updated_by_device_id ?? null,
+          updated_by_device_id: deviceId && c.updated_by_device_id === deviceId
+            ? null
+            : (c.updated_by_device_id ?? null),
           scope: c.scope || 'ledger',
         };
       }),
@@ -445,6 +519,7 @@ snapshotRouter.get('/full', async (c) => {
           if (row.from_account_name) item.fromAccountName = row.from_account_name;
           if (row.to_account_sync_id) item.toAccountId = row.to_account_sync_id;
           if (row.to_account_name) item.toAccountName = row.to_account_name;
+          if (row.transfer_to_amount != null) item.transferToAmount = row.transfer_to_amount;
           if (row.tags_csv) item.tags = row.tags_csv;
           if (row.tag_sync_ids_json) {
             try {

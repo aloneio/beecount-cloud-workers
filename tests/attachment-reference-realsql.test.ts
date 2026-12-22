@@ -39,6 +39,7 @@ function makeD1(s: DatabaseSync): D1Database {
 
 const DDL = `
   CREATE TABLE read_tx_projection (
+    transfer_to_amount REAL,
     ledger_id TEXT, sync_id TEXT, user_id TEXT, tx_type TEXT, amount REAL DEFAULT 0, happened_at TEXT, note TEXT,
     category_sync_id TEXT, category_name TEXT, category_kind TEXT,
     account_sync_id TEXT, account_name TEXT,

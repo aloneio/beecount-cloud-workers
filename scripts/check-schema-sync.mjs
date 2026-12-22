@@ -42,7 +42,8 @@ const KNOWN = {
   //   last_edited_by_user_id(0012) / scope+ledger_id 可空(0010)
   columnAdditions: {
     // #150 延迟附件 GC（上游 models.py ReadTxProjection 已有；CI 参照自家 main）
-    read_tx_projection: ['pending_attachment_gc_json', 'attachment_gc_after'],
+    // Cross-currency transfers retain their destination account's actual amount.
+    read_tx_projection: ['pending_attachment_gc_json', 'attachment_gc_after', 'transfer_to_amount'],
   },
   columnMissing: {},
   // 类型/约束级已知差异：键为 "表.列"，值为原因（有意为之）

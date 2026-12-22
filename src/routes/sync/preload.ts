@@ -97,7 +97,7 @@ export async function preloadPushApplyContext(
       const rows = await db.prepare(
         `SELECT sync_id, tx_type, amount, happened_at, note, category_sync_id, category_name, category_kind,
           account_sync_id, account_name, from_account_sync_id, from_account_name,
-          to_account_sync_id, to_account_name, tags_csv, tag_sync_ids_json, attachments_json,
+          to_account_sync_id, to_account_name, transfer_to_amount, tags_csv, tag_sync_ids_json, attachments_json,
           tx_index, created_by_user_id, last_edited_by_user_id,
           exclude_from_stats, exclude_from_budget, currency_code, native_amount,
           pending_attachment_gc_json, attachment_gc_after

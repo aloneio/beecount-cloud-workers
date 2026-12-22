@@ -15,6 +15,7 @@ import {
   resolveTxCategory,
 } from '../../lib/category-hierarchy';
 import type { McpContext, LedgerInfo, TxRow } from '../types';
+import { reportingAmounts } from '../../lib/reporting-currency';
 
 /** 日期边界（对齐上游 date_boundary：裸日期含当天、无时区按 UTC；end 包尾） */
 /**
@@ -509,21 +510,37 @@ export async function listBudgets(
     let spent = 0;
     if (categoryIds) {
       const placeholders = categoryIds.map(() => '?').join(',');
-      const row = await db.prepare(
-        `SELECT COALESCE(SUM(COALESCE(native_amount, amount)), 0) AS total FROM read_tx_projection
+      const rows = await db.prepare(
+        `SELECT amount, currency_code, native_amount FROM read_tx_projection
          WHERE ledger_id = ? AND category_sync_id IN (${placeholders}) AND tx_type = 'expense'
            AND happened_at >= ? AND happened_at < ?
            AND exclude_from_budget = 0`
-      ).bind(led.id, ...categoryIds, currentMonth, nextMonth).first<{ total: number }>();
-      spent = Math.abs(Number(row?.total ?? 0));
+      ).bind(led.id, ...categoryIds, currentMonth, nextMonth).all<{
+        amount: number; currency_code: string | null; native_amount: number | null;
+      }>();
+      const { amounts } = await reportingAmounts(
+        db,
+        c.userId,
+        rows.results.map((row) => ({ ...row, ledger_currency: led.currency || 'CNY' })),
+        led.currency || 'CNY',
+      );
+      spent = Math.abs(amounts.reduce<number>((total, amount) => total + (amount ?? 0), 0));
     } else {
-      const row = await db.prepare(
-        `SELECT COALESCE(SUM(COALESCE(native_amount, amount)), 0) AS total FROM read_tx_projection
+      const rows = await db.prepare(
+        `SELECT amount, currency_code, native_amount FROM read_tx_projection
          WHERE ledger_id = ? AND tx_type = 'expense'
            AND happened_at >= ? AND happened_at < ?
            AND exclude_from_budget = 0`
-      ).bind(led.id, currentMonth, nextMonth).first<{ total: number }>();
-      spent = Math.abs(Number(row?.total ?? 0));
+      ).bind(led.id, currentMonth, nextMonth).all<{
+        amount: number; currency_code: string | null; native_amount: number | null;
+      }>();
+      const { amounts } = await reportingAmounts(
+        db,
+        c.userId,
+        rows.results.map((row) => ({ ...row, ledger_currency: led.currency || 'CNY' })),
+        led.currency || 'CNY',
+      );
+      spent = Math.abs(amounts.reduce<number>((total, amount) => total + (amount ?? 0), 0));
     }
     out.push({
       id: b.sync_id,
@@ -575,7 +592,7 @@ export async function getLedgerStats(
 /**
  * 分析汇总（对齐上游 get_analytics_summary：复用生产 workspace_analytics 口径）。
  * - 校验 scope ∈ {month, year, all}、tz_offset_minutes ∈ [-720, 840]
- * - 金额口径 native_amount ?? amount；exclude_from_stats=True 不计入（NULL 视为不计入）
+ * - 缺失本位币快照的外币仅按有效汇率只读折算；无汇率时不计入本位币汇总
  * - 返回 ledger/ledger_id/currency/scope/period/income/expense/balance/transaction_count
  *   /top_categories(10)/series/anomaly_months/range/calculation
  */
@@ -599,16 +616,23 @@ export async function getAnalyticsSummary(
   const monthStartDay = Math.min(Math.max(led.month_start_day ?? 1, 1), 28);
   const { startAt, endAt, normalizedPeriod } = analyticsRange(scope, opts.period ?? null, tzOffset, monthStartDay);
 
-  let q = `SELECT tx_type, COALESCE(native_amount, amount) AS amount, happened_at,
+  let q = `SELECT tx_type, amount, currency_code, native_amount, happened_at,
                   ledger_id, category_sync_id, category_name, category_kind
            FROM read_tx_projection WHERE ledger_id = ? AND exclude_from_stats = 0`;
   const p: unknown[] = [led.id];
   if (startAt) { q += ' AND happened_at >= ?'; p.push(startAt); }
   if (endAt) { q += ' AND happened_at < ?'; p.push(endAt); }
   const rows = await db.prepare(q).bind(...p).all<{
-    tx_type: string; amount: number; happened_at: string; ledger_id: string;
+    tx_type: string; amount: number; currency_code: string | null; native_amount: number | null;
+    happened_at: string; ledger_id: string;
     category_sync_id: string | null; category_name: string | null; category_kind: string | null;
   }>();
+  const { amounts, missing } = await reportingAmounts(
+    db,
+    c.userId,
+    rows.results.map((row) => ({ ...row, ledger_currency: led.currency || 'CNY' })),
+    led.currency || 'CNY',
+  );
   // #157：按账本 owner 分类树把 L2 子分类汇总到 L1（对齐上游 workspace_analytics）
   const hierarchies = await loadOwnerHierarchies(db, [led.user_id]);
   const hierarchy = hierarchies.get(led.user_id);
@@ -624,12 +648,16 @@ export async function getAnalyticsSummary(
   let expense = 0;
   const seriesMap = new Map<string, { expense: number; income: number }>();
   const categoryByBucket: Record<string, Record<string, number>> = {};
-  for (const r of rows.results) {
+  for (const [index, r] of rows.results.entries()) {
     if (!r.happened_at) continue;
-    const amt = Number(r.amount ?? 0);
+    const amt = amounts[index];
     transactionCount += 1;
     const bucket = bucketKey(scope, r.happened_at, tzOffset, monthStartDay);
     const slot = seriesMap.get(bucket) ?? { expense: 0, income: 0 };
+    if (amt == null) {
+      seriesMap.set(bucket, slot);
+      continue;
+    }
     if (r.tx_type === 'income') {
       income += amt; slot.income += amt;
     } else if (r.tx_type === 'expense') {
@@ -726,6 +754,7 @@ export async function getAnalyticsSummary(
     expense,
     balance: income - expense,
     transaction_count: transactionCount,
+    ...(missing.length > 0 ? { missing_currencies: [...new Set(missing)].sort() } : {}),
     top_categories: topCategories,
     series,
     anomaly_months: anomalyMonths,

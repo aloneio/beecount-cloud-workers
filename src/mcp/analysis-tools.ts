@@ -19,6 +19,7 @@ import {
   type OwnerCategoryHierarchy,
 } from '../lib/category-hierarchy';
 import type { McpContext } from './types';
+import { reportingAmounts } from '../lib/reporting-currency';
 
 export interface TransactionFilter {
   date_from?: string | null;
@@ -236,23 +237,33 @@ export async function analyzeTransactions(c: McpContext, args: AnalyzeArgs): Pro
         return criteria.tag_ids!.every(id => ids.includes(id));
       });
     }
-    const totals: Record<string, unknown> = { income: 0, expense: 0, transfer: 0, transaction_count: rows.length, transfer_by_currency: {} as Record<string, number> };
+    const { amounts, missing } = await reportingAmounts(
+      db,
+      userId,
+      rows.map((row) => ({ ...row, ledger_currency: ledger.currency || 'CNY' })),
+      ledger.currency || 'CNY',
+    );
+    const totals: Record<string, unknown> = {
+      income: 0,
+      expense: 0,
+      transfer: 0,
+      transaction_count: rows.length,
+      transfer_by_currency: {} as Record<string, number>,
+      ...(missing.length > 0 ? { missing_currencies: [...new Set(missing)].sort() } : {}),
+    };
     const groups = new Map<string, Record<string, unknown>>();
     // #157：category_level=top 时 L2 子分类并入 L1，并保留子分类明细
     const topSubMaps = new Map<string, Map<string, Record<string, unknown>>>();
     let first: string | null = null;
     let last: string | null = null;
-    for (const row of rows) {
-      let amount = row.native_amount !== null && row.native_amount !== undefined ? Number(row.native_amount) : Number(row.amount || 0);
+    for (const [index, row] of rows.entries()) {
+      let amount = amounts[index] ?? 0;
       const transferCurrency = String(
         row.currency_code || accountCurrencies.get(row.from_account_sync_id ?? '') || ledger.currency || 'CNY',
       );
       if (row.tx_type === 'transfer') {
         const tbc = totals.transfer_by_currency as Record<string, number>;
         tbc[transferCurrency] = (tbc[transferCurrency] ?? 0) + Number(row.amount || 0);
-        if (transferCurrency !== (ledger.currency || 'CNY').toUpperCase() && row.native_amount === null) {
-          amount = 0;
-        }
       }
       if (row.tx_type === 'income' || row.tx_type === 'expense' || row.tx_type === 'transfer') {
         totals[row.tx_type] = Number(totals[row.tx_type]) + amount;

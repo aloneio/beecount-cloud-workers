@@ -712,7 +712,7 @@ export async function applyChangeToProjection(
           : await db.prepare(
           `SELECT tx_type, amount, happened_at, note, category_sync_id, category_name, category_kind,
            account_sync_id, account_name, from_account_sync_id, from_account_name,
-           to_account_sync_id, to_account_name, tags_csv, tag_sync_ids_json, attachments_json,
+           to_account_sync_id, to_account_name, transfer_to_amount, tags_csv, tag_sync_ids_json, attachments_json,
            tx_index, created_by_user_id, last_edited_by_user_id,
            exclude_from_stats, exclude_from_budget, currency_code, native_amount,
            pending_attachment_gc_json, attachment_gc_after
@@ -733,6 +733,7 @@ export async function applyChangeToProjection(
           from_account_name: nullOr((payload as any).fromAccountName ?? existingTx?.from_account_name),
           to_account_sync_id: nullOr((payload as any).toAccountId ?? existingTx?.to_account_sync_id),
           to_account_name: nullOr((payload as any).toAccountName ?? existingTx?.to_account_name),
+          transfer_to_amount: (payload as any).transferToAmount ?? (payload as any).transfer_to_amount ?? existingTx?.transfer_to_amount ?? null,
           tags_csv: resolvedTagsCsv ?? (existingTx?.tags_csv as string) ?? null,
           tag_sync_ids_json: (payload as any).tagIds ? safeJsonStringify((payload as any).tagIds) : (existingTx?.tag_sync_ids_json as string) ?? null,
           attachments_json: (payload as any).attachments ? safeJsonStringify((payload as any).attachments) : (existingTx?.attachments_json as string) ?? null,
@@ -847,13 +848,13 @@ export async function applyChangeToProjection(
               category_sync_id, category_name, category_kind,
               account_sync_id, account_name,
               from_account_sync_id, from_account_name,
-              to_account_sync_id, to_account_name,
+              to_account_sync_id, to_account_name, transfer_to_amount,
               tags_csv, tag_sync_ids_json, attachments_json, tx_index,
               created_by_user_id, last_edited_by_user_id, source_change_id,
               currency_code, native_amount,
               exclude_from_stats, exclude_from_budget,
               pending_attachment_gc_json, attachment_gc_after)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .bind(
             ledgerId,
@@ -872,6 +873,7 @@ export async function applyChangeToProjection(
             txMerged.from_account_name,
             txMerged.to_account_sync_id,
             txMerged.to_account_name,
+            txMerged.transfer_to_amount,
             txMerged.tags_csv,
             txMerged.tag_sync_ids_json,
             txMerged.attachments_json,

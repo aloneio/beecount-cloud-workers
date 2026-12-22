@@ -21,6 +21,11 @@ import {
 } from './winner';
 import { preloadPushApplyContext } from './preload';
 import { applyChangeToProjection, applyUserChangeToProjection } from './apply';
+import {
+  hasMobileAccountBalanceCompat,
+  loadMobileAccountStates,
+  restoreCanonicalInitialBalance,
+} from './mobile-account-balance';
 import { httpError, httpErrorPayload, validationError } from '../../lib/http-error';
 
 export const pushRouter = new Hono<{ Bindings: Bindings; Variables: Variables }>();
@@ -291,6 +296,7 @@ pushRouter.post('/push', zValidator('json', SyncPushRequestSchema), async (c) =>
     if (changes.length > 0) {
       // 准备有效的变更查询参数
       const validChangeEntries = changes
+        .filter(c => !USER_GLOBAL_TYPES_FOR_FILTER.includes(c.entity_type))
         .map(c => ({
           ledgerId: c.ledger_id ? ledgerMap[c.ledger_id]?.id : undefined,
           entity_type: c.entity_type,
@@ -341,7 +347,7 @@ pushRouter.post('/push', zValidator('json', SyncPushRequestSchema), async (c) =>
     const USER_GLOBAL_LEDGER_SENTINEL = '__user_global__';
 const USER_GLOBAL_TYPES = ['category', 'account', 'tag', 'exchange_rate_override'];
     const userGlobalEntries = changes
-      .filter(c => USER_GLOBAL_TYPES.includes(c.entity_type) && !c.ledger_id)
+      .filter(c => USER_GLOBAL_TYPES.includes(c.entity_type))
       .map(c => ({ entity_type: c.entity_type, entity_sync_id: c.entity_sync_id }));
 
     for (let i = 0; i < userGlobalEntries.length; i += 30) {
@@ -403,6 +409,17 @@ const USER_GLOBAL_TYPES = ['category', 'account', 'tag', 'exchange_rate_override
       newChangeId: number;
       storedPayloadJson: string;
     }> = [];
+
+    const hasAccountBalancePayload = changes.some((change) =>
+      change.entity_type === 'account' && change.action === 'upsert' && change.payload
+      && (Object.hasOwn(change.payload, 'initialBalance') || Object.hasOwn(change.payload, 'initial_balance')),
+    );
+    const accountStatesForPush = hasAccountBalancePayload
+      ? await loadMobileAccountStates(db, userId)
+      : new Map();
+    const deviceUsesAccountBalanceCompat = hasAccountBalancePayload
+      ? await hasMobileAccountBalanceCompat(db, userId, deviceId)
+      : false;
 
     // 冲突审计日志收集器：批量执行替代逐条 INSERT，避免超 api_limit
     const conflictAuditStmts: any[] = [];
@@ -557,6 +574,64 @@ const USER_GLOBAL_TYPES = ['category', 'account', 'tag', 'exchange_rate_override
           }
         }
 
+        if (change.entity_type === 'category' && change.action === 'upsert') {
+          const payload = typeof change.payload === 'object' && change.payload !== null
+            ? change.payload as Record<string, unknown>
+            : {};
+          const rejectCategoryChange = (reason: string) => {
+            rejected++;
+            conflictCount++;
+            const conflictSample = {
+              reason,
+              ledgerId: change.ledger_id,
+              entityType: change.entity_type,
+              entitySyncId: change.entity_sync_id,
+              existingChangeId: latestChange?.change_id ?? null,
+            };
+            if (conflictList.length < 20) conflictList.push(conflictSample);
+            itemReceipts[changeIdx].reason = reason;
+            conflictAuditStmts.push(
+              db.prepare(
+                `INSERT INTO audit_logs (user_id, ledger_id, action, metadata_json)
+                 VALUES (?, ?, 'sync_push', ?)`,
+              ).bind(
+                userId,
+                null,
+                safeJsonStringify({ entityType: 'sync_conflict', entityId: null, details: conflictSample, level: 'INFO', logger: null }),
+              ),
+            );
+          };
+          const name = typeof payload.name === 'string' ? payload.name.trim() : '';
+          if (!name) {
+            rejectCategoryChange('invalid_category_name_rejected');
+            continue;
+          }
+          const level = Number(payload.level ?? 1);
+          const parentSyncId = typeof payload.parentSyncId === 'string' ? payload.parentSyncId.trim() : '';
+          const parentName = typeof payload.parentName === 'string' ? payload.parentName.trim() : '';
+          const hasParentField = Object.hasOwn(payload, 'parentSyncId')
+            || Object.hasOwn(payload, 'parent_sync_id')
+            || Object.hasOwn(payload, 'parentName')
+            || Object.hasOwn(payload, 'parent_name');
+          const isFullCategoryPayload = Object.hasOwn(payload, 'sortOrder') || Object.hasOwn(payload, 'sort_order');
+          if (level === 2 && !parentSyncId && !parentName && !hasParentField
+              && (!latestChange || isFullCategoryPayload)) {
+            rejectCategoryChange('invalid_category_parent_rejected');
+            continue;
+          }
+          if (level === 2 && parentSyncId) {
+            const parent = await db.prepare(
+              `SELECT sync_id, name FROM user_category_projection
+               WHERE user_id = ? AND sync_id = ? AND kind = ? AND level = 1`,
+            ).bind(userId, parentSyncId, payload.kind ?? 'expense').first<{ sync_id: string; name: string }>();
+            if (!parent) {
+              rejectCategoryChange('invalid_category_parent_reference_rejected');
+              continue;
+            }
+            change.payload = { ...payload, parentSyncId: parent.sync_id, parentName: parent.name };
+          }
+        }
+
         // #150：已被跨账本移动走（retirement）的源交易，迟到的 upsert 永久拒绝，
         // 否则旧设备会把已移动的交易在原账本「复活」。（对齐上游 transaction_moved）
         if (!isUserGlobal && change.entity_type === 'transaction' && ledgerRowId
@@ -699,6 +774,25 @@ const USER_GLOBAL_TYPES = ['category', 'account', 'tag', 'exchange_rate_override
             const latestWinner = await buildWinner(db, latestChange, winnerLedgerRef);
             payloadForStorage = { ...latestWinner.payload, ...patch };
           }
+        }
+
+        if (change.entity_type === 'account' && typeof payloadForStorage === 'object' && payloadForStorage !== null) {
+          const payload = { ...payloadForStorage } as Record<string, unknown>;
+          const rawInitialBalance = payload.initialBalance ?? payload.initial_balance;
+          const state = accountStatesForPush.get(change.entity_sync_id);
+          if (deviceUsesAccountBalanceCompat && rawInitialBalance !== undefined && state) {
+            const incoming = Number(rawInitialBalance);
+            const canonicalCurrent = Number(state.initial_balance ?? 0);
+            if (Number.isFinite(incoming) && Math.abs(incoming - canonicalCurrent) > 1e-9) {
+              const canonical = restoreCanonicalInitialBalance(state, incoming);
+              if (canonical !== null) {
+                payload.initialBalance = canonical;
+                if (Object.hasOwn(payload, 'initial_balance')) payload.initial_balance = canonical;
+              }
+            }
+          }
+          payloadForStorage = payload;
+          change.payload = payload;
         }
 
         // 注入 createdByUserId / updatedByUserId（与原版 §7 对齐）

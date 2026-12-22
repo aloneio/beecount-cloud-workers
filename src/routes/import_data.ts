@@ -165,7 +165,11 @@ function buildTxPayload(tx: ImportTransaction, autoTags: string[], categoryId: s
     accountName: tx.accountName ?? null,
     fromAccountName: tx.fromAccountName ?? null,
     toAccountName: tx.toAccountName ?? null,
+    transferToAmount: tx.transferToAmount ?? null,
     currencyCode: tx.currencyCode ?? null,
+    nativeAmount: tx.nativeAmount ?? null,
+    excludeFromStats: tx.excludeFromStats ?? false,
+    excludeFromBudget: tx.excludeFromBudget ?? false,
     tags: allTags.length ? allTags : undefined,
   };
 }
@@ -329,7 +333,7 @@ importRouter.post('/upload', async (c) => {
 
   let existing = { txKeys: new Set<string>(), categoryNames: new Set<string>(), accountNames: new Set<string>(), tagNames: new Set<string>() };
   if (formTargetLedgerId) {
-    existing = await buildExistingSets(db, formTargetLedgerId);
+    existing = await buildExistingSets(db, formTargetLedgerId, userId);
   }
 
   for (const tx of sampleTxs) {
@@ -430,7 +434,7 @@ importRouter.post('/:token/preview', zValidator('json', ImportPreviewSchema), as
   // Compute stats
   let existing = { txKeys: new Set<string>(), categoryNames: new Set<string>(), accountNames: new Set<string>(), tagNames: new Set<string>() };
   if (targetLedgerId) {
-    existing = await buildExistingSets(db, targetLedgerId);
+    existing = await buildExistingSets(db, targetLedgerId, userId);
   }
   const stats = computeStats(txs, existing, session.data.rows, mapping);
 
@@ -582,7 +586,7 @@ importRouter.post('/:token/execute', async (c) => {
   const txs = applyMapping(session.data.rows, mapping);
 
   // Get existing sets for dedup
-  const existing = await buildExistingSets(db, targetLedgerId);
+  const existing = await buildExistingSets(db, targetLedgerId, userId);
 
   // SSE stream for execution progress
   const encoder = new TextEncoder();
@@ -674,12 +678,12 @@ importRouter.post('/:token/execute', async (c) => {
                   category_sync_id, category_name, category_kind,
                   account_sync_id, account_name,
                   from_account_sync_id, from_account_name,
-                  to_account_sync_id, to_account_name,
+                  to_account_sync_id, to_account_name, transfer_to_amount,
                   tags_csv, tag_sync_ids_json, tx_index, source_change_id,
                   exclude_from_stats, exclude_from_budget,
                   created_by_user_id, last_edited_by_user_id,
                   currency_code, native_amount)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_insert_rowid()),
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_insert_rowid()),
                   ?, ?, ?, ?, ?, ?)`
               ).bind(
                 ledger.id, syncId, userId,
@@ -689,13 +693,14 @@ importRouter.post('/:token/execute', async (c) => {
                 txAccountCols.account_sync_id, txAccountCols.account_name,
                 txAccountCols.from_account_sync_id, txAccountCols.from_account_name,
                 txAccountCols.to_account_sync_id, txAccountCols.to_account_name,
+                tx.txType === 'transfer' ? tx.transferToAmount ?? null : null,
                 tagsCsv, tx.tagIds ? JSON.stringify(tx.tagIds) : null,
                 0,
                 // 对齐上游导入（缺省 False）；列是 NOT NULL，缺省不能绑 NULL
                 tx.excludeFromStats ? 1 : 0,
                 tx.excludeFromBudget ? 1 : 0,
                 userId, userId,
-                tx.currencyCode ?? null, tx.nativeAmount ?? tx.amount,
+                tx.currencyCode ?? null, tx.nativeAmount ?? null,
               ),
             ]);
 

@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import writeRouter from '../../src/routes/write';
 import readRouter from '../../src/routes/read';
+import workspaceRouter from '../../src/routes/workspace';
 import { createRealDb, WRITE_PATH_TABLES } from '../helpers/realsql-db';
 
 // 真实 SQLite 全链路验证 writeRouter（App/Web/MCP 写路径）的交易账户字段规范化。
@@ -29,6 +30,7 @@ beforeEach(() => {
   });
   app.route('/api/v1/write', writeRouter);
   app.route('/api/v1/read', readRouter);
+  app.route('/api/v1/read/workspace', workspaceRouter);
 });
 
 afterEach(() => sqlite.close());
@@ -89,7 +91,7 @@ describe('writeRouter 交易账户字段规范化（真实 SQLite）', () => {
     const txBody = await txRes.json() as { items: Array<{ from_account_currency: string | null; to_account_currency: string | null; transfer_to_amount: number | null }> };
     expect(txBody.items[0]).toMatchObject({ from_account_currency: 'EUR', to_account_currency: 'CNY', transfer_to_amount: 850 });
 
-    const res = await app.request('/api/v1/read/ledgers/ledger-1/accounts', {}, { DB: db });
+    const res = await app.request('/api/v1/read/workspace/accounts?ledger_id=ledger-1', {}, { DB: db });
     expect(res.status).toBe(200);
     const accounts = await res.json() as Array<{ id: string; balance: number }>;
     expect(accounts.find((a) => a.id === 'acc-eur')?.balance).toBe(400);

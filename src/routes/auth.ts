@@ -204,6 +204,7 @@ authRouter.post('/register', zValidator('json', z.object({
       `INSERT INTO users (id, email, password_hash, is_admin, is_enabled)
        VALUES (?, ?, ?, 0, 1)`
     ).bind(userId, email, passwordHash),
+    db.prepare('INSERT INTO user_profiles (user_id) VALUES (?)').bind(userId),
     db.prepare(
       `INSERT INTO devices (id, user_id, name, platform, app_version, os_version, device_model, last_ip, last_seen_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`

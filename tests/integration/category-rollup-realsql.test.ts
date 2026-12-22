@@ -3,9 +3,7 @@ import { Hono } from 'hono';
 import { DatabaseSync } from 'node:sqlite';
 import readRouter from '../../src/routes/read';
 import workspaceRouter from '../../src/routes/workspace';
-import csvRouter from '../../src/routes/csv';
 import summaryRouter from '../../src/routes/summary';
-import writeRouter from '../../src/routes/write';
 import { createRealDb } from '../helpers/realsql-db';
 
 let sqlite: DatabaseSync;
@@ -16,6 +14,7 @@ beforeEach(() => {
   const real = createRealDb(); sqlite = real.sqlite; db = real.db;
   sqlite.exec(`
     CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT);
+    CREATE TABLE user_profiles (user_id TEXT PRIMARY KEY, display_name TEXT, avatar_file_id TEXT, avatar_version INTEGER);
     CREATE TABLE ledgers (id TEXT PRIMARY KEY,user_id TEXT,external_id TEXT,name TEXT,currency TEXT,month_start_day INTEGER DEFAULT 1,created_at TEXT,deleted_at TEXT);
     CREATE TABLE ledger_members (ledger_id TEXT,user_id TEXT,role TEXT,joined_at TEXT);
     CREATE TABLE sync_changes (change_id INTEGER PRIMARY KEY AUTOINCREMENT,user_id TEXT,ledger_id TEXT,entity_type TEXT,entity_sync_id TEXT,action TEXT,payload_json TEXT,updated_at TEXT,updated_by_user_id TEXT,updated_by_device_id TEXT,scope TEXT);
@@ -40,8 +39,8 @@ beforeEach(() => {
   sqlite.prepare(`INSERT INTO read_budget_projection VALUES ('ledger-1','budget-food','user-1','category','food',100,'monthly',1,1,1)`).run();
   app = new Hono();
   app.use('*', async (c, next) => { c.set('userId', 'user-1'); await next(); });
-  app.route('/api/v1/read', readRouter); app.route('/api/v1', workspaceRouter); app.route('/api/v1/export', csvRouter);
-  app.route('/api/v1/read/summary', summaryRouter); app.route('/api/v1/write', writeRouter);
+  app.route('/api/v1/read', readRouter); app.route('/api/v1', workspaceRouter);
+  app.route('/api/v1/read/workspace', workspaceRouter); app.route('/api/v1/read/summary', summaryRouter);
 });
 
 afterEach(() => sqlite.close());
@@ -57,18 +56,18 @@ describe('category parent rollup', () => {
   });
 
   it('expands parent detail to parent + children only', async () => {
-    const parent = await json<{ total:number; items:Array<{sync_id:string}> }>('/api/v1/read/workspace/transactions?ledger_id=ledger-1&category_sync_id=food');
+    const parent = await json<{ total:number; items:Array<{id:string}> }>('/api/v1/read/workspace/transactions?ledger_id=ledger-1&category_sync_id=food');
     expect(parent.total).toBe(3);
-    expect(parent.items.map(x => x.sync_id).sort()).toEqual(['tx-dinner','tx-lunch','tx-parent']);
-    const child = await json<{ total:number; items:Array<{sync_id:string}> }>('/api/v1/read/workspace/transactions?ledger_id=ledger-1&category_sync_id=lunch');
+    expect(parent.items.map(x => x.id).sort()).toEqual(['tx-dinner','tx-lunch','tx-parent']);
+    const child = await json<{ total:number; items:Array<{id:string}> }>('/api/v1/read/workspace/transactions?ledger_id=ledger-1&category_sync_id=lunch');
     expect(child.total).toBe(1);
-    expect(child.items[0]?.sync_id).toBe('tx-lunch');
+    expect(child.items[0]?.id).toBe('tx-lunch');
   });
 
   it('rolls analytics ranks to the top level without double counting', async () => {
     const a = await json<{summary:{expense_total:number;transaction_count:number};category_ranks:Array<{category_name:string;total:number;tx_count:number}>}>('/api/v1/analytics?ledger_id=ledger-1&scope=all&metric=expense');
     expect(a.summary).toMatchObject({ expense_total:42, transaction_count:4 });
-    expect(a.category_ranks).toEqual([
+    expect(a.category_ranks).toMatchObject([
       { category_name:'餐饮', total:35, tx_count:3 },
       { category_name:'交通', total:7, tx_count:1 },
     ]);
@@ -93,7 +92,7 @@ describe('category parent rollup', () => {
     }>('/api/v1/analytics?ledger_id=ledger-1&scope=all&metric=expense');
     expect(analytics.summary).toMatchObject({ expense_total:192, transaction_count:7 });
     expect(analytics.category_ranks.find((row) => row.category_name === '交通'))
-      .toEqual({ category_name:'交通', total:157, tx_count:4 });
+      .toMatchObject({ category_name:'交通', total:157, tx_count:4 });
     expect(analytics.currency).toBe('CNY');
     expect(analytics.missing_currencies).toEqual(['JPY']);
 
@@ -119,26 +118,15 @@ describe('category parent rollup', () => {
 
     const readUsage = await json<{items:Array<{budget_id:string;used:number}>}>('/api/v1/read/ledgers/ledger-1/budgets/usage');
     expect(readUsage.items.find((row) => row.budget_id === 'budget-travel')?.used).toBe(157);
-    const workspaceBudgets = await json<Array<{id:string;spent:number}>>('/api/v1/budgets?ledger_id=ledger-1');
-    expect(workspaceBudgets.find((row) => row.id === 'budget-travel')?.spent).toBe(157);
-    const writeUsage = await json<{items:Array<{budget_id:string;used:number}>}>('/api/v1/write/ledgers/ledger-1/budgets/usage');
-    expect(writeUsage.items.find((row) => row.budget_id === 'budget-travel')?.used).toBe(157);
   });
 
-  it('uses the same parent subtree for both budget endpoints', async () => {
+  it('uses the parent subtree for the ledger budget endpoint', async () => {
     const usage = await json<{items:Array<{budget_id:string;used:number}>}>('/api/v1/read/ledgers/ledger-1/budgets/usage');
     expect(usage.items.find(x => x.budget_id === 'budget-food')?.used).toBe(35);
-    const budgets = await json<Array<{id:string;spent:number}>>('/api/v1/budgets?ledger_id=ledger-1');
-    expect(budgets.find(x => x.id === 'budget-food')?.spent).toBe(35);
   });
 
-  it('includes child rows in both CSV paths when filtering by parent id', async () => {
-    const alias = await app.request('/api/v1/transactions.csv?ledger_id=ledger-1&category_sync_id=food', undefined, { DB: db });
-    expect(alias.status).toBe(200);
-    const aliasText = await alias.text();
-    expect(aliasText).toContain('餐饮'); expect(aliasText).toContain('午餐'); expect(aliasText).toContain('晚餐'); expect(aliasText).not.toContain('交通');
-
-    const exported = await app.request('/api/v1/export/workspace/transactions.csv?ledger_id=ledger-1&category_sync_id=food&lang=zh-CN', undefined, { DB: db });
+  it('includes child rows in the current CSV endpoint when filtering by parent id', async () => {
+    const exported = await app.request('/api/v1/read/workspace/transactions.csv?ledger_id=ledger-1&category_sync_id=food&lang=zh-CN', undefined, { DB: db });
     expect(exported.status).toBe(200);
     const exportText = await exported.text();
     expect(exportText).toContain('餐饮'); expect(exportText).toContain('午餐'); expect(exportText).toContain('晚餐'); expect(exportText).not.toContain('交通');

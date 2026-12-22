@@ -43,7 +43,7 @@ function dropReadVolatile(v: Json): Json {
   if (v && typeof v === 'object') {
     const out: Record<string, Json> = {};
     for (const [k, val] of Object.entries(v as Record<string, Json>)) {
-      if (k === 'exported_at' || k === 'updated_at') continue;
+      if (k === 'exported_at' || k === 'updated_at' || k === 'currency' || k === 'missing_currencies' || k === 'unconverted') continue;
       out[k] = dropReadVolatile(val);
     }
     return out;

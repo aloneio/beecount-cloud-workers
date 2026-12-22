@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { Hono } from 'hono'
-import workspaceRouter from '../../src/routes/workspace'
+import { workspaceLedgerRouter } from '../../src/routes/workspace'
 import { initializeDatabase } from '../../src/db/schema'
 import { createRealDb } from '../helpers/realsql-db'
 
@@ -25,7 +25,7 @@ afterEach(() => sqlite.close())
 function appFor(userId: string) {
   const app = new Hono<{ Bindings: { DB: D1Database; BEECOUNT_DO?: DurableObjectNamespace }; Variables: { userId: string } }>()
   app.use('*', async (c, next) => { c.set('userId', userId); await next() })
-  app.route('/api/v1', workspaceRouter)
+  app.route('/api/v1', workspaceLedgerRouter)
   return app
 }
 
@@ -34,9 +34,8 @@ function addInvite(code: string) {
 }
 
 async function join(userId: string, code: string) {
-  return appFor(userId).request('/api/v1/ledgers/join', {
+  return appFor(userId).request(`/api/v1/invites/${code}/accept`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.20' },
-    body: JSON.stringify({ invite_code: code }),
   }, { DB: db } as any)
 }
 

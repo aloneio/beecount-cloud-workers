@@ -156,6 +156,10 @@ export function GlobalEditDialogs() {
         editingOwnerUserId: tx.created_by_user_id || '',
         tx_type: tx.tx_type,
         amount: String(tx.amount),
+        transfer_currency_mode: tx.tx_type === 'transfer' && tx.transfer_to_amount != null && tx.transfer_to_amount !== tx.amount
+          ? 'different'
+          : 'same',
+        transfer_to_amount: tx.transfer_to_amount == null ? '' : String(tx.transfer_to_amount),
         happened_at: tx.happened_at,
         // v30 多币种:回显该笔币种 + 原币种(提交时币种未变不发字段,金额
         // 变更折算由 server L14 隐含汇率联动,防快照漂移)

@@ -73,13 +73,6 @@ export async function loadRatesToBase(
     // Keep automatic rates when the optional override table is unavailable.
   }
 
-  // BeeCount's accounting convention treats stablecoins at USD par.
-  const usdRate = rates.USD;
-  if (usdRate) {
-    if (!rates.USDT) rates.USDT = usdRate;
-    if (!rates.USDC) rates.USDC = usdRate;
-  }
-
   return {
     rates,
     missing: [...requested].filter((quote) => !positive(rates[quote])).sort(),
