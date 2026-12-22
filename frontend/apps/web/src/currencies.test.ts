@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { CURRENCY_CODES, currencyDisplayName } from '@beecount/web-features'
+import { CURRENCY_CODES, currencyDisplayName, isForeignTx, transactionBaseConversion } from '@beecount/web-features'
 
 describe('currencies', () => {
   it('CURRENCY_CODES 覆盖全部 + 含 issue#273 请求的 KES/XAF/XOF', () => {
@@ -23,5 +23,20 @@ describe('currencies', () => {
 
   it('中文 locale 返回本地化名', () => {
     expect(currencyDisplayName('USD', 'zh-CN')).toBe('美元')
+  })
+
+  it('外币显示不依赖本位币折算快照是否存在或与原币数不同', () => {
+    expect(isForeignTx({ currency_code: 'USD', ledger_currency: 'CNY', amount: 1.69, native_amount: null })).toBe(true)
+    expect(isForeignTx({ currency_code: 'USD', ledger_currency: 'CNY', amount: 1.81, native_amount: 1.81 })).toBe(true)
+    expect(isForeignTx({ currency_code: 'CNY', ledger_currency: 'CNY', amount: 10, native_amount: null })).toBe(false)
+  })
+
+  it('区分保存快照、只读参考折算和不可折算交易', () => {
+    const foreign = { amount: 2.67, currency_code: 'SGD', ledger_currency: 'CNY' }
+    expect(transactionBaseConversion({ ...foreign, native_amount: 13.5, estimated_native_amount: 13.76 }))
+      .toEqual({ amount: 13.5, estimated: false })
+    expect(transactionBaseConversion({ ...foreign, native_amount: null, estimated_native_amount: 13.76 }))
+      .toEqual({ amount: 13.76, estimated: true })
+    expect(transactionBaseConversion({ ...foreign, native_amount: null })).toBeNull()
   })
 })

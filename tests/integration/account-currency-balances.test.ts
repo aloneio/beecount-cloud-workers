@@ -23,7 +23,8 @@ beforeEach(() => {
       hidden INTEGER DEFAULT 0, source_change_id INTEGER DEFAULT 0
     );
     CREATE TABLE read_tx_projection (
-      sync_id TEXT PRIMARY KEY, ledger_id TEXT, tx_type TEXT, amount REAL, currency_code TEXT, native_amount REAL, transfer_to_amount REAL,
+      sync_id TEXT PRIMARY KEY, ledger_id TEXT, user_id TEXT DEFAULT 'user-1', tx_index INTEGER DEFAULT 0,
+      tx_type TEXT, amount REAL, currency_code TEXT, native_amount REAL, transfer_to_amount REAL,
       happened_at TEXT, account_sync_id TEXT, from_account_sync_id TEXT, to_account_sync_id TEXT, exclude_from_stats INTEGER DEFAULT 0
     );
     CREATE TABLE user_profiles (user_id TEXT PRIMARY KEY, primary_currency TEXT);
@@ -159,6 +160,35 @@ describe('Account balances use account-currency amounts', () => {
   });
 });
 
+describe('Transaction read endpoints preserve foreign-currency context', () => {
+  it('returns ledger currency and a read-only reference for missing foreign snapshots', async () => {
+    addAccount();
+    addTransaction({ sync_id: 'snapshot', amount: 10, native_amount: 70 });
+    addTransaction({ sync_id: 'missing', amount: 10, native_amount: null });
+    sqlite.exec(`INSERT INTO exchange_rate_cache VALUES ('CNY', '{"USD":0.125}')`);
+
+    type Transaction = {
+      id: string;
+      currency_code: string | null;
+      ledger_currency: string | null;
+      native_amount: number | null;
+      estimated_native_amount: number | null;
+    };
+    const workspace = await get<{ items: Transaction[] }>('/api/v1/read/workspace/transactions?ledger_id=cny-ledger');
+    const ledger = await get<Transaction[]>('/api/v1/read/ledgers/cny-ledger/transactions');
+
+    for (const rows of [workspace.items, ledger]) {
+      expect(rows.find((row) => row.id === 'snapshot')).toMatchObject({
+        currency_code: 'USD', ledger_currency: 'CNY', native_amount: 70, estimated_native_amount: null,
+      });
+      expect(rows.find((row) => row.id === 'missing')).toMatchObject({
+        currency_code: 'USD', ledger_currency: 'CNY', native_amount: null, estimated_native_amount: 80,
+      });
+    }
+    expect(sqlite.prepare("SELECT native_amount FROM read_tx_projection WHERE sync_id = 'missing'").get()?.native_amount).toBeNull();
+  });
+});
+
 describe('Ledger and net-worth currency semantics remain unchanged', () => {
   it('uses native_amount for ledger income and expense, falling back for legacy rows', async () => {
     addAccount();
@@ -178,11 +208,22 @@ describe('Ledger and net-worth currency semantics remain unchanged', () => {
     });
     sqlite.exec(`INSERT INTO user_profiles VALUES ('user-1', 'CNY');
       INSERT INTO user_exchange_rate_projection VALUES ('user-1', 'CNY', 'USD', '7.2');`);
-    const history = await get<{ series: { bucket: string; net_worth: number }[] }>('/api/v1/net-worth-history');
+    const history = await get<{ series: { bucket: string; net_worth: number }[]; missing_currencies: string[] }>('/api/v1/net-worth-history');
     expect(history.series).toHaveLength(2);
     expect(history.series[0].bucket).toBe('2026-01');
     expect(history.series[0].net_worth).toBeCloseTo(6480); // (1000 - 100) USD * 7.2
     expect(history.series[1].bucket).toBe('2026-02');
     expect(history.series[1].net_worth).toBeCloseTo(6840); // (1000 - 100 + 50) USD * 7.2
+    expect(history.missing_currencies).toEqual([]);
+  });
+
+  it('does not add accounts with missing rates into net-worth history at a 1:1 rate', async () => {
+    addAccount('cny-account', 'CNY', 0);
+    addAccount('jpy-account', 'JPY', 1000);
+    addTransaction({ account_sync_id: 'cny-account', currency_code: 'CNY', amount: 1, native_amount: 1 });
+    sqlite.exec(`INSERT INTO user_profiles VALUES ('user-1', 'CNY');`);
+    const history = await get<{ series: { net_worth: number }[]; missing_currencies: string[] }>('/api/v1/net-worth-history');
+    expect(history.series[0]?.net_worth).toBeCloseTo(-1);
+    expect(history.missing_currencies).toEqual(['JPY']);
   });
 });

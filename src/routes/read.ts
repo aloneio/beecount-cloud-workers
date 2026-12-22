@@ -26,6 +26,13 @@ import { normalizeTransactionAccounts } from '../lib/transaction-normalization';
 import { categorySubtreeIds, loadCategoryHierarchy } from '../lib/category-hierarchy';
 import { resolveTransactionCategory } from '../lib/transfer-category';
 import { serverLogger } from '../lib/logger';
+import {
+  estimateMissingNativeAmounts,
+  reportingAmounts,
+  summarizeUnconverted,
+  type ReportingAmountRow,
+  type UnconvertedSubtotal,
+} from '../lib/reporting-currency';
 import { z } from 'zod';
 
 // ===========================
@@ -86,6 +93,8 @@ interface ReadLedgerOut {
   role: 'owner' | 'editor' | 'viewer';
   is_shared: boolean;
   member_count: number;
+  missing_currencies: string[];
+  unconverted: UnconvertedSubtotal[];
 }
 
 /** 账本详情输出 */
@@ -102,6 +111,8 @@ interface ReadTransactionOut {
   transfer_to_amount: number | null;
   currency_code: string | null;
   native_amount: number | null;
+  ledger_currency: string | null;
+  estimated_native_amount: number | null;
   happened_at: string;
   note: string | null;
   category_name: string | null;
@@ -234,6 +245,50 @@ type Variables = {
 
 const readRouter = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
+type ReportingTransactionRow = ReportingAmountRow & {
+  tx_type: string;
+};
+
+type ReportingTotals = {
+  incomeTotal: number;
+  expenseTotal: number;
+  missingCurrencies: string[];
+  unconverted: UnconvertedSubtotal[];
+};
+
+async function reportingTotals(
+  db: D1Database,
+  userId: string,
+  ledgerCurrency: string,
+  rows: ReadonlyArray<ReportingTransactionRow>,
+): Promise<ReportingTotals> {
+  const reportable = rows.filter((row) => row.tx_type === 'income' || row.tx_type === 'expense');
+  const reportingRows = reportable.map((row) => ({ ...row, ledger_currency: ledgerCurrency }));
+  const { amounts, missing } = await reportingAmounts(
+    db,
+    userId,
+    reportingRows,
+    ledgerCurrency,
+  );
+  const unconverted = summarizeUnconverted(reportingRows, amounts, ledgerCurrency);
+  let incomeTotal = 0;
+  let expenseTotal = 0;
+
+  for (const [index, row] of reportable.entries()) {
+    const amount = amounts[index];
+    if (amount == null) continue;
+    if (row.tx_type === 'income') incomeTotal += amount;
+    if (row.tx_type === 'expense') expenseTotal += amount;
+  }
+
+  return {
+    incomeTotal,
+    expenseTotal,
+    missingCurrencies: [...new Set([...missing, ...unconverted.map((row) => row.currency)])].sort(),
+    unconverted,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // GET /read/ledgers - 列出用户所有账本
 // ---------------------------------------------------------------------------
@@ -303,17 +358,22 @@ readRouter.get('/ledgers', async (c) => {
     ).bind(...ledgerIds).all<{ ledger_id: string; action: string }>();
     const tombstoneSet = new Set(tombstoneRows.results.map(r => r.ledger_id));
 
-    // 2. 批量查收支汇总
+    // 2. 折算收支时绝不把缺失 native_amount 的外币原数当成本位币。
     const totalsRows = await db.prepare(
-      `SELECT ledger_id,
-              COUNT(*) as tx_count,
-              COALESCE(SUM(CASE WHEN tx_type = 'income' THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as income_total,
-              COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as expense_total
+      `SELECT ledger_id, tx_type, amount, currency_code, native_amount
        FROM read_tx_projection WHERE ledger_id IN (${placeholders})
-       AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)
-       GROUP BY ledger_id`
-    ).bind(...ledgerIds).all<{ ledger_id: string; tx_count: number; income_total: number; expense_total: number }>();
-    const totalsMap = new Map(totalsRows.results.map(r => [r.ledger_id, r]));
+       AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)`
+    ).bind(...ledgerIds).all<ReportingTransactionRow & { ledger_id: string }>();
+    const rowsByLedger = new Map<string, ReportingTransactionRow[]>();
+    for (const row of totalsRows.results) {
+      const rows = rowsByLedger.get(row.ledger_id) ?? [];
+      rows.push(row);
+      rowsByLedger.set(row.ledger_id, rows);
+    }
+    const totalsMap = new Map(await Promise.all(ledgers.results.map(async (ledger) => [
+      ledger.id,
+      await reportingTotals(db, userId, ledger.currency || 'CNY', rowsByLedger.get(ledger.id) ?? []),
+    ] as const)));
 
     // 3. 批量查成员数
     const memberRows = await db.prepare(
@@ -333,15 +393,17 @@ readRouter.get('/ledgers', async (c) => {
         ledger_name: ledger.name ?? ledger.external_id,
         currency: ledger.currency || 'CNY',
         month_start_day: ledger.month_start_day ?? 1,
-        transaction_count: totals?.tx_count ?? 0,
-        income_total: totals?.income_total ?? 0,
-        expense_total: totals?.expense_total ?? 0,
-        balance: (totals?.income_total ?? 0) - (totals?.expense_total ?? 0),
+        transaction_count: rowsByLedger.get(ledger.id)?.length ?? 0,
+        income_total: totals?.incomeTotal ?? 0,
+        expense_total: totals?.expenseTotal ?? 0,
+        balance: (totals?.incomeTotal ?? 0) - (totals?.expenseTotal ?? 0),
         exported_at: now,
         updated_at: now,
         role: (ledger.role || 'owner') as 'owner' | 'editor' | 'viewer',
         is_shared: memberCount > 1,
         member_count: memberCount,
+        missing_currencies: totals?.missingCurrencies ?? [],
+        unconverted: totals?.unconverted ?? [],
       });
     }
   }
@@ -494,6 +556,7 @@ readRouter.get('/workspace/transactions', async (c) => {
   await ensureTxProjectionSynced(db, userId);
 
   let query = `SELECT rt.*, l.external_id AS ledger_external_id,
+    l.currency AS ledger_currency,
     aa.currency AS account_currency,
     fa.currency AS from_account_currency,
     ta.currency AS to_account_currency
@@ -608,7 +671,8 @@ readRouter.get('/workspace/transactions', async (c) => {
   const countBindings = bindings.slice(0, -2); // 去掉最后的 limit 和 offset
   const totalResult = await db.prepare(`SELECT COUNT(*) as cnt FROM (${countQuery})`).bind(...countBindings).first<{ cnt: number }>();
 
-  const items = rows.results.map((row) => {
+  const estimates = await estimateMissingNativeAmounts(db, userId, rows.results);
+  const items = rows.results.map((row, index) => {
     const tagIds = safeJsonParse<string[]>(row.tag_sync_ids_json as string | null) ?? [];
     const attachments = safeJsonParse<Array<Record<string, unknown>>>(
       row.attachments_json as string | null
@@ -623,6 +687,8 @@ readRouter.get('/workspace/transactions', async (c) => {
       transfer_to_amount: (row.transfer_to_amount as number) ?? null,
       currency_code: (row.currency_code as string) ?? null,
       native_amount: (row.native_amount as number) ?? null,
+      ledger_currency: (row.ledger_currency as string) ?? null,
+      estimated_native_amount: estimates[index] ?? null,
       happened_at: row.happened_at as string,
       note: row.note as string | null,
       tags_list: parseTagsCsv(row.tags_csv as string | null),
@@ -765,23 +831,17 @@ readRouter.get('/ledgers/:ledgerExternalId', async (c) => {
     .bind(ledger.id)
     .first<{ max_id: number | null }>();
 
-  // 汇总统计
-  const totals = await db
+  // 汇总统计：缺失外币快照时按有效汇率只读折算，绝不把原币数直接相加到本位币。
+  const totalRows = await db
     .prepare(
-      `SELECT
-         COUNT(*) as tx_count,
-         COALESCE(SUM(CASE WHEN tx_type = 'income' THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as income_total,
-         COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as expense_total
+      `SELECT tx_type, amount, currency_code, native_amount
        FROM read_tx_projection
        WHERE ledger_id = ?
        AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)`
     )
     .bind(ledger.id)
-    .first<{
-      tx_count: number;
-      income_total: number;
-      expense_total: number;
-    }>();
+    .all<ReportingTransactionRow>();
+  const totals = await reportingTotals(db, userId, ledger.currency || 'CNY', totalRows.results);
 
   // 计算成员数
   const memberCount = await db
@@ -795,16 +855,18 @@ readRouter.get('/ledgers/:ledgerExternalId', async (c) => {
     ledger_name: ledger.name ?? ledger.external_id,
     currency: ledger.currency || 'CNY',
     month_start_day: ledger.month_start_day ?? 1,
-    transaction_count: totals?.tx_count ?? 0,
-    income_total: totals?.income_total ?? 0,
-    expense_total: totals?.expense_total ?? 0,
-    balance: (totals?.income_total ?? 0) - (totals?.expense_total ?? 0),
+    transaction_count: totalRows.results.length,
+    income_total: totals.incomeTotal,
+    expense_total: totals.expenseTotal,
+    balance: totals.incomeTotal - totals.expenseTotal,
     exported_at: now,
     updated_at: now,
     role: userRole as 'owner' | 'editor' | 'viewer',
     is_shared: totalMembers > 1,
     member_count: totalMembers,
     source_change_id: latestChangeId?.max_id ?? 0,
+    missing_currencies: totals.missingCurrencies,
+    unconverted: totals.unconverted,
   };
 
   return c.json(response);
@@ -1041,10 +1103,12 @@ readRouter.get('/ledgers/:ledgerExternalId/transactions', async (c) => {
 
   // 构建查询
   let ledgerTxQuery = `SELECT rt.*,
+    l.currency AS ledger_currency,
     aa.currency AS account_currency,
     fa.currency AS from_account_currency,
     ta.currency AS to_account_currency
     FROM read_tx_projection rt
+    LEFT JOIN ledgers l ON l.id = rt.ledger_id
     LEFT JOIN user_account_projection aa ON aa.sync_id = rt.account_sync_id
     LEFT JOIN user_account_projection fa ON fa.sync_id = rt.from_account_sync_id
     LEFT JOIN user_account_projection ta ON ta.sync_id = rt.to_account_sync_id
@@ -1119,7 +1183,8 @@ readRouter.get('/ledgers/:ledgerExternalId/transactions', async (c) => {
     serverLogger.info('src.routers.read', '[READ] Error getting owner info:', err);
   }
 
-  const result: ReadTransactionOut[] = rows.results.map((row) => {
+  const estimates = await estimateMissingNativeAmounts(db, userId, rows.results);
+  const result: ReadTransactionOut[] = rows.results.map((row, index) => {
     const tagIds = safeJsonParse<string[]>(row.tag_sync_ids_json as string | null) ?? [];
     const attachments = safeJsonParse<Array<Record<string, unknown>>>(
       row.attachments_json as string | null
@@ -1133,6 +1198,8 @@ readRouter.get('/ledgers/:ledgerExternalId/transactions', async (c) => {
       transfer_to_amount: (row.transfer_to_amount as number) ?? null,
       currency_code: (row.currency_code as string) ?? null,
       native_amount: (row.native_amount as number) ?? null,
+      ledger_currency: (row.ledger_currency as string) ?? null,
+      estimated_native_amount: estimates[index] ?? null,
       happened_at: row.happened_at as string,
       note: row.note as string | null,
       category_name: row.category_name as string | null,
@@ -1546,8 +1613,8 @@ readRouter.get('/ledgers/:ledgerExternalId/budgets/usage', async (c) => {
   }
   if (!ledger) return c.json({ error: 'Ledger not found' }, 404);
 
-  // 获取 month_start_day（与原版 _current_period_range 对齐）
-  const ledgerDetail = await db.prepare('SELECT month_start_day FROM ledgers WHERE id = ?').bind(ledger.id).first<{ month_start_day: number }>();
+  // 获取本位币与 month_start_day（与原版 _current_period_range 对齐）
+  const ledgerDetail = await db.prepare('SELECT currency, month_start_day FROM ledgers WHERE id = ?').bind(ledger.id).first<{ currency: string; month_start_day: number }>();
   const monthStartDay = Math.min(Math.max(ledgerDetail?.month_start_day ?? 1, 1), 28);
 
   const now = new Date();
@@ -1576,48 +1643,42 @@ readRouter.get('/ledgers/:ledgerExternalId/budgets/usage', async (c) => {
     .bind(ledger.id)
     .all<{ sync_id: string; budget_type: string; category_sync_id: string | null; amount: number; period: string }>();
 
-  const usage: Array<{
-    budget_id: string;
-    category_id: string | null;
-    budget_amount: number;
-    spent_amount: number;
-    period: string;
-  }> = [];
   const categoryHierarchy = await loadCategoryHierarchy(db, userId);
+  const expenseRows = await db
+    .prepare(
+      `SELECT tx_type, amount, currency_code, native_amount, category_sync_id
+       FROM read_tx_projection
+       WHERE ledger_id = ? AND tx_type = 'expense'
+       AND happened_at >= ? AND happened_at < ?
+       AND (exclude_from_budget IS NULL OR exclude_from_budget = 0 OR exclude_from_budget = false)`
+    )
+    .bind(ledger.id, currentMonth, nextMonth)
+    .all<ReportingTransactionRow & { category_sync_id: string | null }>();
+  const { amounts } = await reportingAmounts(
+    db,
+    userId,
+    expenseRows.results.map((row) => ({ ...row, ledger_currency: ledgerDetail?.currency || 'CNY' })),
+    ledgerDetail?.currency || 'CNY',
+  );
 
-  for (const b of budgets.results) {
-    let spent = 0;
-    if (b.budget_type === 'category' && b.category_sync_id) {
-      // Parent budgets cover the full category subtree; child budgets remain child-only.
-      const categorySyncIds = categorySubtreeIds(categoryHierarchy, b.category_sync_id);
-      const placeholders = categorySyncIds.map(() => '?').join(',');
-      const row = await db
-        .prepare(`SELECT COALESCE(SUM(COALESCE(native_amount, amount)), 0) as total FROM read_tx_projection
-                   WHERE ledger_id = ? AND category_sync_id IN (${placeholders}) AND tx_type = 'expense'
-                   AND happened_at >= ? AND happened_at < ?
-                   AND (exclude_from_budget IS NULL OR exclude_from_budget = 0 OR exclude_from_budget = false)`)
-        .bind(ledger.id, ...categorySyncIds, currentMonth, nextMonth)
-        .first<{ total: number }>();
-      spent = row?.total ?? 0;
-    } else {
-      const row = await db
-        .prepare(`SELECT COALESCE(SUM(COALESCE(native_amount, amount)), 0) as total FROM read_tx_projection
-                   WHERE ledger_id = ? AND tx_type = 'expense'
-                   AND happened_at >= ? AND happened_at < ?
-                   AND (exclude_from_budget IS NULL OR exclude_from_budget = 0 OR exclude_from_budget = false)`)
-        .bind(ledger.id, currentMonth, nextMonth)
-        .first<{ total: number }>();
-      spent = row?.total ?? 0;
-    }
-
-    usage.push({
-      budget_id: b.sync_id,
-      category_id: b.category_sync_id,
-      budget_amount: b.amount,
+  const usage = budgets.results.map((budget) => {
+    const categoryIds = budget.budget_type === 'category' && budget.category_sync_id
+      ? new Set(categorySubtreeIds(categoryHierarchy, budget.category_sync_id))
+      : null;
+    const spent = expenseRows.results.reduce(
+      (total, row, index) => categoryIds && !categoryIds.has(row.category_sync_id || '')
+        ? total
+        : total + (amounts[index] ?? 0),
+      0,
+    );
+    return {
+      budget_id: budget.sync_id,
+      category_id: budget.category_sync_id,
+      budget_amount: budget.amount,
       spent_amount: spent,
-      period: b.period,
-    });
-  }
+      period: budget.period,
+    };
+  });
 
   return c.json({ items: usage.map(u => ({ budget_id: u.budget_id, used: u.spent_amount })) });
 });

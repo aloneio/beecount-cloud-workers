@@ -35,6 +35,9 @@ interface Props {
   currentYearSeries: WorkspaceAnalyticsSeriesItem[]
   allTimeSummary: WorkspaceAnalyticsSummary | null
   allTimeSeries: WorkspaceAnalyticsSeriesItem[]
+  monthUnconverted: NonNullable<WorkspaceAnalytics['unconverted']>
+  yearUnconverted: NonNullable<WorkspaceAnalytics['unconverted']>
+  allUnconverted: NonNullable<WorkspaceAnalytics['unconverted']>
   analyticsData: WorkspaceAnalytics | null
   analyticsIncomeRanks: WorkspaceAnalytics['category_ranks']
   ledgerCounts: WorkspaceLedgerCounts | null
@@ -69,6 +72,9 @@ export function OverviewSection({
   currentYearSeries,
   allTimeSummary,
   allTimeSeries,
+  monthUnconverted,
+  yearUnconverted,
+  allUnconverted,
   analyticsData,
   analyticsIncomeRanks,
   ledgerCounts,
@@ -97,6 +103,9 @@ export function OverviewSection({
         yearSeries={currentYearSeries}
         allSummary={allTimeSummary || undefined}
         allSeries={allTimeSeries}
+        monthUnconverted={monthUnconverted}
+        yearUnconverted={yearUnconverted}
+        allUnconverted={allUnconverted}
         ledgerCounts={ledgerCounts || undefined}
         budgets={budgets}
         budgetUsageById={budgetUsageById}

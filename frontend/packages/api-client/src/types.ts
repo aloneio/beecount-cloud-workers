@@ -161,6 +161,14 @@ export type ReadLedger = {
   role: 'owner' | 'editor' | 'viewer'
   is_shared?: boolean
   member_count?: number
+  /** 未能折算进账本本位币的币种；非空时汇总不完整。 */
+  missing_currencies?: string[]
+  unconverted?: Array<{
+    currency: string
+    transaction_count: number
+    income_total: number
+    expense_total: number
+  }>
 }
 
 export type ReadLedgerDetail = ReadLedger & {
@@ -199,8 +207,12 @@ export type ReadTransaction = {
   exclude_from_budget?: boolean
   /** 交易原币种(ISO)。历史交易可能为 null,视作账本本位币。 */
   currency_code?: string | null
-  /** 折账本本位币的金额快照(记账时汇率,保存即定)。null 时 fallback 用 amount。 */
+  /** 交易所属账本本位币，用于区分外币金额与本位币金额。 */
+  ledger_currency?: string | null
+  /** 折账本本位币的金额快照(记账时汇率,保存即定)。 */
   native_amount?: number | null
+  /** 缺失快照时，按最近可用汇率计算的只读参考值，不可写回历史快照。 */
+  estimated_native_amount?: number | null
   last_change_id: number
   ledger_id?: string | null
   ledger_name?: string | null
@@ -412,6 +424,15 @@ export type WorkspaceAnalytics = {
   category_ranks: WorkspaceAnalyticsCategoryRank[]
   /** 仅 scope=year 时填,已发生月份 < 3 时为空。 */
   anomaly_months: WorkspaceAnalyticsAnomalyMonth[]
+  currency?: string
+  /** 未能折算进当前汇总币种的币种；非空时汇总不完整。 */
+  missing_currencies?: string[]
+  unconverted?: Array<{
+    currency: string
+    transaction_count: number
+    income_total: number
+    expense_total: number
+  }>
   range: WorkspaceAnalyticsRange
 }
 
@@ -774,4 +795,7 @@ export type NetWorthHistorySeriesItem = {
 export type NetWorthHistory = {
   series: NetWorthHistorySeriesItem[]
   multi_currency: boolean
+  currency?: string
+  /** 缺少汇率而未折算进净值的账户币种。 */
+  missing_currencies?: string[]
 }

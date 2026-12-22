@@ -174,13 +174,34 @@ export async function resolveCurrencyFields(opts: {
   return { currency_code: eff, native_amount: opts.amount / rate }
 }
 
-/** 列表/详情的「外币交易」判定:折算快照存在且 ≠ 原币值。 */
+/** 列表/详情的外币判定以交易币种与账本本位币比较；折算快照缺失时仍须标出原币种。 */
 export function isForeignTx(row: {
   currency_code?: string | null
+  ledger_currency?: string | null
   native_amount?: number | null
   amount: number
 }): boolean {
-  return Boolean(
-    row.currency_code && row.native_amount != null && row.native_amount !== row.amount
-  )
+  const transactionCurrency = (row.currency_code || '').trim().toUpperCase()
+  const ledgerCurrency = (row.ledger_currency || '').trim().toUpperCase()
+  if (transactionCurrency && ledgerCurrency) return transactionCurrency !== ledgerCurrency
+  // 兼容未返回 ledger_currency 的旧 API 数据。
+  return Boolean(transactionCurrency && row.native_amount != null && row.native_amount !== row.amount)
+}
+
+/** 区分保存的记账时快照和只读参考折算。 */
+export function transactionBaseConversion(row: {
+  currency_code?: string | null
+  ledger_currency?: string | null
+  native_amount?: number | null
+  estimated_native_amount?: number | null
+  amount: number
+}): { amount: number; estimated: boolean } | null {
+  if (!isForeignTx(row)) return null
+  if (typeof row.native_amount === 'number' && Number.isFinite(row.native_amount)) {
+    return { amount: row.native_amount, estimated: false }
+  }
+  if (typeof row.estimated_native_amount === 'number' && Number.isFinite(row.estimated_native_amount)) {
+    return { amount: row.estimated_native_amount, estimated: true }
+  }
+  return null
 }

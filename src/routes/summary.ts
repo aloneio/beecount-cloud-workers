@@ -13,7 +13,7 @@
  */
 
 import { Hono } from 'hono';
-import { loadRatesToBase, reportingAmount } from '../lib/reporting-currency';
+import { reportingAmounts, summarizeUnconverted } from '../lib/reporting-currency';
 
 type Bindings = {
   DB: D1Database;
@@ -70,26 +70,20 @@ summaryRouter.get('/', async (c) => {
     .all<{ tx_type: string; amount: number; native_amount: number | null; currency_code: string | null; happened_at: string }>();
 
   const baseCurrency = (ledger.currency || 'CNY').toUpperCase();
-  const currenciesNeedingRates = new Set(
-    rows.results
-      .filter((row) => row.native_amount == null)
-      .map((row) => (row.currency_code || baseCurrency).toUpperCase())
-      .filter((quote) => quote !== baseCurrency),
+  const reportingRows = rows.results.map((row) => ({ ...row, ledger_currency: baseCurrency }));
+  const { amounts, missing } = await reportingAmounts(
+    db,
+    userId,
+    reportingRows,
+    baseCurrency,
   );
-  const rateResult = await loadRatesToBase(db, userId, baseCurrency, currenciesNeedingRates);
-  const missingCurrencies = new Set(rateResult.missing);
+  const unconverted = summarizeUnconverted(reportingRows, amounts, baseCurrency);
+  const missingCurrencies = new Set([...missing, ...unconverted.map((row) => row.currency)]);
   let incomeTotal = 0;
   let expenseTotal = 0;
-  for (const row of rows.results) {
-    const converted = reportingAmount(
-      { ...row, ledger_currency: baseCurrency },
-      baseCurrency,
-      rateResult.rates,
-    );
-    if (converted == null) {
-      missingCurrencies.add((row.currency_code || baseCurrency).toUpperCase());
-      continue;
-    }
+  for (const [index, row] of rows.results.entries()) {
+    const converted = amounts[index];
+    if (converted == null) continue;
     if (row.tx_type === 'income') incomeTotal += converted;
     if (row.tx_type === 'expense') expenseTotal += converted;
   }
@@ -104,6 +98,7 @@ summaryRouter.get('/', async (c) => {
     latest_happened_at: happenedAt.at(-1) ?? null,
     currency: baseCurrency,
     missing_currencies: [...missingCurrencies].sort(),
+    unconverted,
   });
 });
 

@@ -108,3 +108,136 @@ export function reportingAmount(
   const rate = positive(ratesToBase[transactionCurrency]);
   return rate ? amount * rate : null;
 }
+
+export type UnconvertedAmount = {
+  currency: string;
+  amount: number;
+};
+
+export type ReportingAmountsResult = {
+  amounts: Array<number | null>;
+  missing: string[];
+  unconverted: UnconvertedAmount[];
+};
+
+export type UnconvertedSubtotal = {
+  currency: string;
+  transaction_count: number;
+  income_total: number;
+  expense_total: number;
+};
+
+/**
+ * Convert a batch without ever treating a missing foreign-currency snapshot or
+ * rate as a same-number amount in the reporting currency. The returned
+ * unconverted rows remain in their actual source currency for callers to
+ * disclose an incomplete total.
+ */
+export async function reportingAmounts(
+  db: D1Database,
+  userId: string,
+  rows: ReadonlyArray<ReportingAmountRow>,
+  reportingBaseCurrency: string,
+): Promise<ReportingAmountsResult> {
+  const base = currency(reportingBaseCurrency, 'CNY');
+  const quotes = new Set<string>();
+
+  for (const row of rows) {
+    const ledgerCurrency = currency(row.ledger_currency, base);
+    const transactionCurrency = currency(row.currency_code, ledgerCurrency);
+    const native = row.native_amount == null ? null : Number(row.native_amount);
+    const sourceCurrency = native != null && Number.isFinite(native)
+      ? ledgerCurrency
+      : transactionCurrency;
+    if (sourceCurrency !== base) quotes.add(sourceCurrency);
+  }
+
+  const { rates, missing } = await loadRatesToBase(db, userId, base, quotes);
+  const amounts = rows.map((row) => reportingAmount(row, base, rates));
+  const unconverted: UnconvertedAmount[] = [];
+
+  for (const [index, row] of rows.entries()) {
+    if (amounts[index] != null) continue;
+    const ledgerCurrency = currency(row.ledger_currency, base);
+    const transactionCurrency = currency(row.currency_code, ledgerCurrency);
+    const native = row.native_amount == null ? null : Number(row.native_amount);
+    const sourceAmount = native != null && Number.isFinite(native)
+      ? native
+      : Number(row.amount);
+    if (!Number.isFinite(sourceAmount)) continue;
+    unconverted.push({
+      currency: native != null && Number.isFinite(native) ? ledgerCurrency : transactionCurrency,
+      amount: sourceAmount,
+    });
+  }
+
+  return { amounts, missing, unconverted };
+}
+
+/** Group unconverted source amounts for API disclosure without leaking a false base-currency total. */
+export function summarizeUnconverted(
+  rows: ReadonlyArray<ReportingAmountRow & { tx_type?: string }>,
+  amounts: ReadonlyArray<number | null>,
+  reportingBaseCurrency: string,
+): UnconvertedSubtotal[] {
+  const base = currency(reportingBaseCurrency, 'CNY');
+  const subtotals = new Map<string, UnconvertedSubtotal>();
+
+  for (const [index, row] of rows.entries()) {
+    if (amounts[index] != null) continue;
+    const ledgerCurrency = currency(row.ledger_currency, base);
+    const transactionCurrency = currency(row.currency_code, ledgerCurrency);
+    const native = row.native_amount == null ? null : Number(row.native_amount);
+    const currencyCode = native != null && Number.isFinite(native) ? ledgerCurrency : transactionCurrency;
+    const amount = native != null && Number.isFinite(native) ? native : Number(row.amount);
+    if (!Number.isFinite(amount)) continue;
+
+    const subtotal = subtotals.get(currencyCode) ?? {
+      currency: currencyCode,
+      transaction_count: 0,
+      income_total: 0,
+      expense_total: 0,
+    };
+    subtotal.transaction_count += 1;
+    if (row.tx_type === 'income') subtotal.income_total += amount;
+    if (row.tx_type === 'expense') subtotal.expense_total += amount;
+    subtotals.set(currencyCode, subtotal);
+  }
+
+  return [...subtotals.values()].sort((left, right) => left.currency.localeCompare(right.currency));
+}
+
+/** Read-only reference conversion for list/detail display. Never persist it as a transaction snapshot. */
+export async function estimateMissingNativeAmounts(
+  db: D1Database,
+  userId: string,
+  rows: ReadonlyArray<Record<string, unknown>>,
+): Promise<Array<number | null>> {
+  const estimates: Array<number | null> = rows.map(() => null);
+  const groups = new Map<string, { quotes: Set<string>; indices: number[] }>();
+
+  for (const [index, row] of rows.entries()) {
+    if (row.tx_type !== 'income' && row.tx_type !== 'expense') continue;
+    if (row.native_amount != null) continue;
+    const base = typeof row.ledger_currency === 'string' ? row.ledger_currency.trim().toUpperCase() : '';
+    const quote = typeof row.currency_code === 'string' ? row.currency_code.trim().toUpperCase() : '';
+    if (!base || !quote || base === quote || typeof row.amount !== 'number' || !Number.isFinite(row.amount)) continue;
+    const group = groups.get(base) ?? { quotes: new Set<string>(), indices: [] };
+    group.quotes.add(quote);
+    group.indices.push(index);
+    groups.set(base, group);
+  }
+
+  await Promise.all([...groups].map(async ([base, group]) => {
+    const { rates } = await loadRatesToBase(db, userId, base, group.quotes);
+    for (const index of group.indices) {
+      const row = rows[index];
+      const rate = positive(rates[String(row.currency_code).trim().toUpperCase()]);
+      if (rate == null) continue;
+      const value = (row.amount as number) * rate;
+      if (Number.isFinite(value)) estimates[index] = value;
+    }
+  }));
+
+  return estimates;
+}

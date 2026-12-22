@@ -37,6 +37,7 @@ import { z } from 'zod';
 import { randomUUID } from 'crypto';
 import { insertAuditLog } from '../lib/audit';
 import { deleteFromStorage } from '../lib/storage-adapter';
+import { reportingAmounts } from '../lib/reporting-currency';
 
 /** 空串/undefined/null 统一归一为 null —— 对齐原版：无值字段是 NULL 而非空字符串 */
 function nullOr(v: unknown): unknown {
@@ -157,12 +158,12 @@ function safeJsonStringify(obj: unknown): string {
 }
 
 /** 查找账本：JOIN ledger_members 支持共享账本，只查 external_id（对齐原版 get_accessible_ledger_by_external_id） */
-async function findLedger(db: D1Database, userId: string, ledgerId: string): Promise<{ id: string; external_id: string } | null> {
+async function findLedger(db: D1Database, userId: string, ledgerId: string): Promise<{ id: string; external_id: string; currency: string } | null> {
   const row = await db.prepare(
-    `SELECT l.id, l.external_id FROM ledgers l
+    `SELECT l.id, l.external_id, l.currency FROM ledgers l
      JOIN ledger_members lm ON l.id = lm.ledger_id
      WHERE l.external_id = ? AND lm.user_id = ?`
-  ).bind(ledgerId, userId).first<{ id: string; external_id: string }>();
+  ).bind(ledgerId, userId).first<{ id: string; external_id: string; currency: string }>();
   return row ?? null;
 }
 
@@ -2114,7 +2115,7 @@ writeRouter.get('/ledgers/:ledgerId/budgets/usage', async (c) => {
 
   const ledger = ledgerIdParam
     ? await findLedger(db, userId, ledgerIdParam)
-    : await db.prepare('SELECT id, external_id, month_start_day FROM ledgers WHERE user_id = ?').bind(userId).first<{ id: string; external_id: string; month_start_day: number }>();
+    : await db.prepare('SELECT id, external_id, currency, month_start_day FROM ledgers WHERE user_id = ?').bind(userId).first<{ id: string; external_id: string; currency: string; month_start_day: number }>();
 
   if (!ledger) {
     return c.json({ error: 'No ledger found' }, 400);
@@ -2151,7 +2152,7 @@ writeRouter.get('/ledgers/:ledgerId/budgets/usage', async (c) => {
 
   const items: Array<{ budget_id: string; used: number }> = [];
   for (const b of dedup.values()) {
-    let baseQuery = `SELECT COALESCE(SUM(COALESCE(native_amount, amount)), 0) as total FROM read_tx_projection
+    let baseQuery = `SELECT tx_type, amount, currency_code, native_amount, category_sync_id FROM read_tx_projection
       WHERE ledger_id = ? AND tx_type = 'expense' AND happened_at >= ? AND happened_at < ?
       AND (exclude_from_budget IS NULL OR exclude_from_budget = 0 OR exclude_from_budget = false)`;
     const params: (string | number)[] = [ledger.id, startStr, endStr];
@@ -2166,8 +2167,16 @@ writeRouter.get('/ledgers/:ledgerId/budgets/usage', async (c) => {
       params.push(...ids);
     }
 
-    const result = await db.prepare(baseQuery).bind(...params).first<{ total: number }>();
-    items.push({ budget_id: b.sync_id, used: Math.abs(result?.total || 0) });
+    const rows = await db.prepare(baseQuery).bind(...params).all<{
+      amount: number; currency_code: string | null; native_amount: number | null;
+    }>();
+    const { amounts } = await reportingAmounts(
+      db,
+      userId,
+      rows.results.map((row) => ({ ...row, ledger_currency: ledger.currency || 'CNY' })),
+      ledger.currency || 'CNY',
+    );
+    items.push({ budget_id: b.sync_id, used: amounts.reduce<number>((total, amount) => total + (amount ?? 0), 0) });
   }
 
   return c.json({ items });

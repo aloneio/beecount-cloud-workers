@@ -9,6 +9,7 @@ import { createAccessToken } from '../auth';
 import { categoryIdsByExactName, categoryRoot, categorySubtreeIds, loadCategoryHierarchy } from '../lib/category-hierarchy';
 import { uploadToStorage } from '../lib/storage-adapter';
 import { sweepDuplicateAttachments } from '../lib/attachment-dedup';
+import { reportingAmounts } from '../lib/reporting-currency';
 
 function nowUtc(): string { return new Date().toISOString(); }
 async function hashToken(t: string): Promise<string> {
@@ -564,17 +565,38 @@ export async function execTool(db: D1Database, env: { JWT_SECRET: string; CLOUD_
         if (dateTo) { q += ' AND happened_at < ?'; p.push(dateTo); }
         const rows = await db.prepare(q).bind(...p).all();
         const items = rows.results as any[];
-        const income = items.filter(x => x.tx_type === 'income').reduce((s, x) => s + (x.native_amount ?? x.amount ?? 0), 0);
-        const expense = items.filter(x => x.tx_type === 'expense').reduce((s, x) => s + (x.native_amount ?? x.amount ?? 0), 0);
+        const { amounts, missing, unconverted } = await reportingAmounts(
+          db,
+          userId,
+          items.map((item) => ({ ...item, ledger_currency: led.currency || 'CNY' })),
+          led.currency || 'CNY',
+        );
+        let income = 0;
+        let expense = 0;
         const categoryHierarchy = await loadCategoryHierarchy(db, userId);
         const catMap = new Map<string, number>();
-        items.filter(x => x.tx_type === 'expense').forEach(x => {
-          const amt = x.native_amount ?? x.amount ?? 0;
-          const nm = categoryRoot(categoryHierarchy, x.category_sync_id)?.name || x.category_name || '(未分类)';
-          catMap.set(nm, (catMap.get(nm) || 0) + amt);
-        });
+        for (const [index, item] of items.entries()) {
+          const amount = amounts[index];
+          if (amount == null) continue;
+          if (item.tx_type === 'income') income += amount;
+          if (item.tx_type === 'expense') {
+            expense += amount;
+            const name = categoryRoot(categoryHierarchy, item.category_sync_id)?.name || item.category_name || '(未分类)';
+            catMap.set(name, (catMap.get(name) || 0) + amount);
+          }
+        }
         const topCats = [...catMap.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([name, total]) => ({ name, total: Math.round(total * 100) / 100 }));
-        r = { ledger: led.name, scope, period, income: Math.round(income * 100) / 100, expense: Math.round(expense * 100) / 100, balance: Math.round((income - expense) * 100) / 100, transaction_count: items.length, top_categories: topCats.map(t => ({ name: t.name, total: Math.round((t.total as number) * 100) / 100 })) };
+        r = {
+          ledger: led.name,
+          scope,
+          period,
+          income: Math.round(income * 100) / 100,
+          expense: Math.round(expense * 100) / 100,
+          balance: Math.round((income - expense) * 100) / 100,
+          transaction_count: items.length,
+          missing_currencies: [...new Set([...missing, ...unconverted.map((row) => row.currency)])].sort(),
+          top_categories: topCats.map(t => ({ name: t.name, total: Math.round((t.total as number) * 100) / 100 })),
+        };
         break;
       }
       case 'list_categories': {
@@ -614,9 +636,23 @@ export async function execTool(db: D1Database, env: { JWT_SECRET: string; CLOUD_
         const lid = led.id;
         const budgets = await db.prepare('SELECT * FROM read_budget_projection WHERE ledger_id = ?').bind(lid).all();
         const now = new Date(); const monthStart = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
-        const spending = await db.prepare('SELECT category_sync_id, SUM(COALESCE(native_amount, amount)) as spent FROM read_tx_projection WHERE ledger_id = ? AND tx_type = \'expense\' AND happened_at >= ? GROUP BY category_sync_id').bind(lid, monthStart).all();
-        const spentMap = new Map<string, number>((spending.results as any[]).map(x => [x.category_sync_id, Number(x.spent || 0)]));
-        const totalExpense = (spending.results as any[]).reduce((s, x) => s + Number(x.spent || 0), 0);
+        const spending = await db.prepare('SELECT category_sync_id, amount, currency_code, native_amount FROM read_tx_projection WHERE ledger_id = ? AND tx_type = \'expense\' AND happened_at >= ?').bind(lid, monthStart).all();
+        const spendingRows = spending.results as any[];
+        const { amounts } = await reportingAmounts(
+          db,
+          userId,
+          spendingRows.map((row) => ({ ...row, ledger_currency: led.currency || 'CNY' })),
+          led.currency || 'CNY',
+        );
+        const spentMap = new Map<string, number>();
+        let totalExpense = 0;
+        for (const [index, row] of spendingRows.entries()) {
+          const amount = amounts[index];
+          if (amount == null) continue;
+          totalExpense += amount;
+          const categoryId = String(row.category_sync_id || '');
+          spentMap.set(categoryId, (spentMap.get(categoryId) || 0) + amount);
+        }
         const categoryHierarchy = await loadCategoryHierarchy(db, userId);
         r = (budgets.results as any[]).map(b => {
           const spent = (b.budget_type === 'total' || !b.category_sync_id)

@@ -9,7 +9,7 @@ import {
   DialogTitle,
   useT,
 } from '@beecount/ui'
-import { buildTagColorMap, TagChip, transferAmountDisplay } from '@beecount/web-features'
+import { buildTagColorMap, isForeignTx, TagChip, transactionBaseConversion, transferAmountDisplay } from '@beecount/web-features'
 import { Calendar, ChevronLeft, ChevronRight, Edit3, Hash, ImageOff, Tag, User, Wallet, X } from 'lucide-react'
 
 import { useAttachmentCache } from '../../context/AttachmentCacheContext'
@@ -49,6 +49,8 @@ export function TransactionDetailDialog({
 
   const open = Boolean(tx)
   const transferDisplay = tx ? transferAmountDisplay(tx) : null
+  const isForeignCurrency = tx ? isForeignTx(tx) : false
+  const conversion = tx ? transactionBaseConversion(tx) : null
   const sign = transferDisplay
       ? ''
       : tx?.tx_type === 'expense'
@@ -106,7 +108,7 @@ export function TransactionDetailDialog({
                       minimumFractionDigits: 2,
                       maximumFractionDigits: 2,
                     })}
-                    {tx.currency_code && tx.native_amount != null && tx.native_amount !== tx.amount ? (
+                    {isForeignCurrency ? (
                       <span className="ml-2 align-middle text-sm font-medium text-muted-foreground">
                         {tx.currency_code}
                       </span>
@@ -115,12 +117,12 @@ export function TransactionDetailDialog({
                 )}
               </span>
               {/* 交易级多币种:外币交易显示折账本本位币快照(记账时汇率) */}
-              {tx.currency_code && tx.native_amount != null && tx.native_amount !== tx.amount ? (
+              {conversion ? (
                 <span
                   className="text-sm tabular-nums text-muted-foreground"
-                  title={t('transactions.convertedToBase')}
+                  title={t(conversion.estimated ? 'transactions.estimatedConversionHelp' : 'transactions.convertedToBase')}
                 >
-                  ≈ {tx.native_amount.toLocaleString('zh-CN', {
+                  ≈ {conversion.amount.toLocaleString('zh-CN', {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
                   })}

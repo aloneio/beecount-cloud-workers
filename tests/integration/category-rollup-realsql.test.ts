@@ -5,6 +5,7 @@ import readRouter from '../../src/routes/read';
 import workspaceRouter from '../../src/routes/workspace';
 import csvRouter from '../../src/routes/csv';
 import summaryRouter from '../../src/routes/summary';
+import writeRouter from '../../src/routes/write';
 import { createRealDb } from '../helpers/realsql-db';
 
 let sqlite: DatabaseSync;
@@ -40,7 +41,7 @@ beforeEach(() => {
   app = new Hono();
   app.use('*', async (c, next) => { c.set('userId', 'user-1'); await next(); });
   app.route('/api/v1/read', readRouter); app.route('/api/v1', workspaceRouter); app.route('/api/v1/export', csvRouter);
-  app.route('/api/v1/read/summary', summaryRouter);
+  app.route('/api/v1/read/summary', summaryRouter); app.route('/api/v1/write', writeRouter);
 });
 
 afterEach(() => sqlite.close());
@@ -83,6 +84,7 @@ describe('category parent rollup', () => {
     insert.run('tx-usd-legacy', 10, now, 10, 'USD', null, now, now);
     insert.run('tx-usd-snapshot', 10, now, 11, 'USD', 70, now, now);
     insert.run('tx-jpy-missing', 1000, now, 12, 'JPY', null, now, now);
+    sqlite.prepare(`INSERT INTO read_budget_projection VALUES ('ledger-1','budget-travel','user-1','category','travel',200,'monthly',1,1,2)`).run();
 
     const analytics = await json<{
       summary:{expense_total:number;transaction_count:number};
@@ -95,9 +97,32 @@ describe('category parent rollup', () => {
     expect(analytics.currency).toBe('CNY');
     expect(analytics.missing_currencies).toEqual(['JPY']);
 
-    const summary = await json<{expense_total:number;missing_currencies:string[]}>('/api/v1/read/summary?ledger_id=ledger-1');
+    const summary = await json<{
+      expense_total:number; missing_currencies:string[];
+      unconverted:Array<{currency:string;transaction_count:number;income_total:number;expense_total:number}>;
+    }>('/api/v1/read/summary?ledger_id=ledger-1');
     expect(summary.expense_total).toBe(192);
     expect(summary.missing_currencies).toEqual(['JPY']);
+    expect(summary.unconverted).toEqual([
+      { currency: 'JPY', transaction_count: 1, income_total: 0, expense_total: 1000 },
+    ]);
+
+    const ledgers = await json<Array<{
+      ledger_id:string; expense_total:number; missing_currencies:string[];
+      unconverted:Array<{currency:string;transaction_count:number;income_total:number;expense_total:number}>;
+    }>>('/api/v1/read/ledgers');
+    expect(ledgers.find((row) => row.ledger_id === 'ledger-1')).toMatchObject({
+      expense_total: 192,
+      missing_currencies: ['JPY'],
+      unconverted: [{ currency: 'JPY', transaction_count: 1, income_total: 0, expense_total: 1000 }],
+    });
+
+    const readUsage = await json<{items:Array<{budget_id:string;used:number}>}>('/api/v1/read/ledgers/ledger-1/budgets/usage');
+    expect(readUsage.items.find((row) => row.budget_id === 'budget-travel')?.used).toBe(157);
+    const workspaceBudgets = await json<Array<{id:string;spent:number}>>('/api/v1/budgets?ledger_id=ledger-1');
+    expect(workspaceBudgets.find((row) => row.id === 'budget-travel')?.spent).toBe(157);
+    const writeUsage = await json<{items:Array<{budget_id:string;used:number}>}>('/api/v1/write/ledgers/ledger-1/budgets/usage');
+    expect(writeUsage.items.find((row) => row.budget_id === 'budget-travel')?.used).toBe(157);
   });
 
   it('uses the same parent subtree for both budget endpoints', async () => {

@@ -10,6 +10,7 @@ import {
 import type {
   ReadBudget,
   ReadLedger,
+  WorkspaceAnalytics,
   WorkspaceAnalyticsAnomalyMonth,
   WorkspaceAnalyticsSeriesItem,
   WorkspaceAnalyticsSummary,
@@ -31,6 +32,9 @@ interface Props {
   yearSeries?: WorkspaceAnalyticsSeriesItem[]
   allSummary?: WorkspaceAnalyticsSummary
   allSeries?: WorkspaceAnalyticsSeriesItem[]
+  monthUnconverted?: NonNullable<WorkspaceAnalytics['unconverted']>
+  yearUnconverted?: NonNullable<WorkspaceAnalytics['unconverted']>
+  allUnconverted?: NonNullable<WorkspaceAnalytics['unconverted']>
   ledgerCounts?: WorkspaceLedgerCounts
   /** 当前账本预算配置 + 当周期 used,空数组 → chip 不显示。 */
   budgets?: ReadBudget[]
@@ -60,6 +64,9 @@ export function HomeHero({
   yearSeries,
   allSummary,
   allSeries,
+  monthUnconverted,
+  yearUnconverted,
+  allUnconverted,
   ledgerCounts,
   budgets,
   budgetUsageById,
@@ -90,6 +97,20 @@ export function HomeHero({
   const scopeLabel = t(`home.scope.${scope}`)
   const scopeBalanceHint = t(`home.scope.${scope}.hint`)
   const monthRangeLabel = scope === 'month' ? periodRangeText(ledgerMonthStartDay) : null
+  const unconvertedByScope: Record<HeroScope, NonNullable<WorkspaceAnalytics['unconverted']>> = {
+    month: monthUnconverted || [],
+    year: yearUnconverted || [],
+    all: allUnconverted || [],
+  }
+  const activeUnconverted = unconvertedByScope[scope]
+  const unconvertedDetails = activeUnconverted
+    .map((row) => {
+      const parts = [`${row.currency} ${row.transaction_count}${t('home.hero.countUnit')}`]
+      if (row.income_total) parts.push(`+${row.income_total.toLocaleString('zh-CN')}`)
+      if (row.expense_total) parts.push(`-${row.expense_total.toLocaleString('zh-CN')}`)
+      return parts.join(' ')
+    })
+    .join('；')
 
   const income = activeSummary?.income_total ?? 0
   const expense = activeSummary?.expense_total ?? 0
@@ -176,6 +197,11 @@ export function HomeHero({
             tone={balance >= 0 ? 'positive' : 'negative'}
             className="mt-1 block font-black tracking-tight"
           />
+          {activeUnconverted.length > 0 ? (
+            <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+              {t('home.hero.incompleteTotals').replace('{details}', unconvertedDetails)}
+            </p>
+          ) : null}
 
           <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
             <HeroStat

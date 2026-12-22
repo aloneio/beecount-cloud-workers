@@ -68,6 +68,9 @@ export function OverviewPage() {
   const [currentMonthCategoryRanks, setCurrentMonthCategoryRanks] = usePageCache<
     WorkspaceAnalytics['category_ranks']
   >(`overview:${bucket}:monthCategoryRanks`, [])
+  const [currentMonthUnconverted, setCurrentMonthUnconverted] = usePageCache<
+    WorkspaceAnalytics['unconverted']
+  >(`overview:${bucket}:monthUnconverted`, [])
   const [currentYearSummary, setCurrentYearSummary] = usePageCache<
     WorkspaceAnalytics['summary'] | null
   >(`overview:${bucket}:yearSummary`, null)
@@ -75,6 +78,9 @@ export function OverviewPage() {
     `overview:${bucket}:yearSeries`,
     []
   )
+  const [currentYearUnconverted, setCurrentYearUnconverted] = usePageCache<
+    WorkspaceAnalytics['unconverted']
+  >(`overview:${bucket}:yearUnconverted`, [])
   const [allTimeSummary, setAllTimeSummary] = usePageCache<WorkspaceAnalytics['summary'] | null>(
     `overview:${bucket}:allSummary`,
     null
@@ -83,6 +89,9 @@ export function OverviewPage() {
     `overview:${bucket}:allSeries`,
     []
   )
+  const [allTimeUnconverted, setAllTimeUnconverted] = usePageCache<
+    WorkspaceAnalytics['unconverted']
+  >(`overview:${bucket}:allUnconverted`, [])
   const [ledgerCounts, setLedgerCounts] = usePageCache<WorkspaceLedgerCounts | null>(
     `overview:${bucket}:ledgerCounts`,
     null
@@ -195,6 +204,7 @@ export function OverviewPage() {
       setAnalyticsData(rYearExpense.value)
       setCurrentYearSummary(rYearExpense.value.summary)
       setCurrentYearSeries(rYearExpense.value.series || [])
+      setCurrentYearUnconverted(rYearExpense.value.unconverted || [])
     }
     if (rYearIncome.status === 'fulfilled') {
       setAnalyticsIncomeRanks(rYearIncome.value.category_ranks || [])
@@ -203,10 +213,12 @@ export function OverviewPage() {
       setCurrentMonthSummary(rMonthly.value.summary)
       setCurrentMonthSeries(rMonthly.value.series || [])
       setCurrentMonthCategoryRanks(rMonthly.value.category_ranks || [])
+      setCurrentMonthUnconverted(rMonthly.value.unconverted || [])
     }
     if (rAll.status === 'fulfilled') {
       setAllTimeSummary(rAll.value.summary)
       setAllTimeSeries(rAll.value.series || [])
+      setAllTimeUnconverted(rAll.value.unconverted || [])
     }
     if (rCounts.status === 'fulfilled') {
       setLedgerCounts(rCounts.value)
@@ -303,6 +315,9 @@ export function OverviewPage() {
       currentYearSeries={currentYearSeries}
       allTimeSummary={allTimeSummary}
       allTimeSeries={allTimeSeries}
+      monthUnconverted={currentMonthUnconverted || []}
+      yearUnconverted={currentYearUnconverted || []}
+      allUnconverted={allTimeUnconverted || []}
       analyticsData={analyticsData}
       analyticsIncomeRanks={analyticsIncomeRanks}
       ledgerCounts={ledgerCounts}
