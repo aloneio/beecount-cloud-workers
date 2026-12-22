@@ -17,7 +17,7 @@ const ATTACH_TABLES = `
   );
   CREATE TABLE mcp_call_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, pat_id TEXT, pat_prefix TEXT, pat_name TEXT,
-    tool_name TEXT, status TEXT, error_message TEXT, args_summary TEXT, duration_ms INTEGER, called_at TEXT
+    tool_name TEXT, status TEXT, error_message TEXT, args_summary TEXT, duration_ms INTEGER, client_ip TEXT, called_at TEXT
   );
 `;
 
@@ -169,19 +169,21 @@ describe('upload_attachment (execTool 集成)', () => {
   });
 
   it('rejects invalid base64 (garbage / data URL prefix / CJK / bad length)', async () => {
-    await expect(callUpload({ file_name: 'a.png', content_base64: 'not-base64!!' })).rejects.toThrow(/not valid base64/);
-    await expect(callUpload({ file_name: 'a.png', content_base64: 'data:image/png;base64,AAAA' })).rejects.toThrow(/not valid base64/);
-    await expect(callUpload({ file_name: 'a.png', content_base64: '中文' })).rejects.toThrow(/not valid base64/);
-    await expect(callUpload({ file_name: 'a.png', content_base64: 'abc' })).rejects.toThrow(/not valid base64/);
+    // 对齐上游文案：content_base64 must be valid standard Base64, without a data URL prefix
+    await expect(callUpload({ file_name: 'a.png', content_base64: 'not-base64!!' })).rejects.toThrow(/content_base64 must be valid standard Base64/);
+    await expect(callUpload({ file_name: 'a.png', content_base64: 'data:image/png;base64,AAAA' })).rejects.toThrow(/content_base64 must be valid standard Base64/);
+    await expect(callUpload({ file_name: 'a.png', content_base64: '中文' })).rejects.toThrow(/content_base64 must be valid standard Base64/);
+    await expect(callUpload({ file_name: 'a.png', content_base64: 'abc' })).rejects.toThrow(/content_base64 must be valid standard Base64/);
   });
 
   it('rejects an empty file', async () => {
-    await expect(callUpload({ file_name: 'a.png', content_base64: '' })).rejects.toThrow(/file is empty/);
+    await expect(callUpload({ file_name: 'a.png', content_base64: '' })).rejects.toThrow(/Attachment file is empty/);
   });
 
   it('rejects files over the 64 MiB upload limit', async () => {
     const big = new Uint8Array(64 * 1024 * 1024 + 1);
-    await expect(callUpload({ file_name: 'big.png', content_base64: toBase64(big) })).rejects.toThrow(/File too large \(max 64 MiB\)/);
+    // 对齐上游文案：Attachment upload too large
+await expect(callUpload({ file_name: 'big.png', content_base64: toBase64(big) })).rejects.toThrow(/Attachment upload too large/);
   }, 30000);
 
   it('requires mcp:write scope (mcp:read cannot upload)', async () => {
@@ -194,14 +196,17 @@ describe('upload_attachment (execTool 集成)', () => {
     expect(out.status).toBe('ledger_not_found');
   });
 
-  it('does not leak file content into the call log summary', async () => {
+  it('args_summary 跳过 note/text/content_base64/file_name(对齐上游 _ARG_SKIP_FIELDS)', async () => {
     await callUpload({ file_name: 'secret.png', content_base64: toBase64(new TextEncoder().encode('TOP-SECRET-BYTES')) });
-    const log = sqlite.prepare('SELECT args_summary FROM mcp_call_logs WHERE tool_name = ? ORDER BY id DESC LIMIT 1').get('upload_attachment');
-    const keys = JSON.parse(log.args_summary);
-    expect(keys).toContain('file_name');
-    expect(keys).toContain('content_base64');
-    expect(log.args_summary).not.toContain('secret.png');
-    expect(log.args_summary).not.toContain('TOP-SECRET-BYTES');
+    const rows = sqlite.prepare('SELECT args_summary FROM mcp_call_logs WHERE tool_name = ? ORDER BY id DESC LIMIT 1').all('upload_attachment') as Array<{ args_summary: string | null }>;
+    const summary = rows[0].args_summary;
+    // 只有 file_name 与 content_base64 两个入参时整条摘要为空；有内容时也不得含敏感字段
+    if (summary !== null) {
+      expect(summary).not.toContain('secret.png');
+      expect(summary).not.toContain('TOP-SECRET-BYTES');
+      expect(summary).not.toContain('content_base64');
+      expect(summary).not.toContain('file_name');
+    }
   });
 });
 

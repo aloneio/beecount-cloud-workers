@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import {
+  fetchSharedResources,
   fetchWorkspaceAccounts,
   fetchWorkspaceAnalytics,
   fetchWorkspaceCategories,
@@ -22,7 +23,7 @@ import { useLedgers } from '../../context/LedgersContext'
 import { usePageCache } from '../../context/PageDataCacheContext'
 import { useSyncRefresh } from '../../context/SyncSocketContext'
 import { setAppBadge } from '../../lib/pwa-badge'
-import { mergeOverviewAccounts } from '../../lib/overviewAccounts'
+import { sharedCategoryToReadCategory } from '../../lib/shared-ledger-mappers'
 import { dispatchOpenDetailCategory } from '../../lib/txDialogEvents'
 
 /**
@@ -107,14 +108,16 @@ export function OverviewPage() {
   const loadAccountsAndTags = useCallback(async () => {
     if (!activeLedgerId) return
     try {
-      const [globalAccounts, ledgerAccounts, tg] = await Promise.all([
-        // 真实当前余额：账户是 user-global，必须与资产页使用相同的全局口径。
-        fetchWorkspaceAccounts(token, { limit: 500 }),
-        // 当前账本活动：仅用于 tx_count / income_total / expense_total。
+      const [a, globalAccounts, tg] = await Promise.all([
         fetchWorkspaceAccounts(token, { ledgerId: activeLedgerId, limit: 500 }),
+        fetchWorkspaceAccounts(token, { limit: 500 }),
         fetchWorkspaceTags(token, { ledgerId: activeLedgerId, limit: 500 }),
       ])
-      setAccounts(mergeOverviewAccounts(globalAccounts, ledgerAccounts))
+      const balances = new Map(globalAccounts.map((row) => [row.id, row]))
+      setAccounts(a.flatMap((row) => {
+        const full = balances.get(row.id)
+        return full ? [{ ...row, balance: full.balance, currency: full.currency }] : []
+      }))
       setTags(tg)
     } catch {
       // dashboard 静默降级
@@ -127,10 +130,14 @@ export function OverviewPage() {
       return
     }
     try {
-      const rows = await fetchWorkspaceCategories(token, {
-        ledgerId: activeLedgerId,
-        limit: 500,
-      })
+      const rows = currentLedger?.is_shared
+        ? ((await fetchSharedResources(token, activeLedgerId)).categories.map(
+            sharedCategoryToReadCategory,
+          ) as unknown as WorkspaceCategory[])
+        : await fetchWorkspaceCategories(token, {
+            ledgerId: activeLedgerId,
+            limit: 500,
+          })
       setCategories(rows)
     } catch {
       // 静默降级:Top 卡片点击拿不到 detail 时回退到 jump-to-tx-page,
@@ -139,7 +146,7 @@ export function OverviewPage() {
     }
     // setCategories 是 usePageCache 稳定 setter
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, activeLedgerId])
+  }, [token, activeLedgerId, currentLedger?.is_shared])
 
   const loadBudgets = useCallback(async () => {
     if (!activeLedgerId) {
@@ -259,26 +266,41 @@ export function OverviewPage() {
     void loadCategories()
   })
 
-  // 把 Top 卡片里只有 name 的点击事件反查成 WorkspaceCategory 后弹详情;
+  // 把 Top 卡片的点击事件优先按 category_id 反查成 WorkspaceCategory 后弹详情;
   // 反查不到(分类被删 / name 是 "Uncategorized" / 异步 race)兜底跳交易页。
   const onCategoryClickFromHome = useCallback(
-    (name: string, kind: 'expense' | 'income') => {
+    (
+      name: string,
+      kind: 'expense' | 'income',
+      categoryId?: string | null,
+      directOnly = false,
+    ) => {
       const trimmed = (name || '').trim()
-      if (!trimmed) {
+      const cid = (categoryId || '').trim()
+      if (!trimmed && !cid) {
         navigate(`/app/transactions`)
         return
       }
-      const cat = categories.find(
-        (c) =>
-          (c.name || '').trim().toLowerCase() === trimmed.toLowerCase() &&
-          (c.kind || '').toLowerCase() === kind,
-      )
+      const cat =
+        (cid ? categories.find((c) => c.id === cid) : undefined) ||
+        categories.find(
+          (c) =>
+            (c.name || '').trim().toLowerCase() === trimmed.toLowerCase() &&
+            (c.kind || '').toLowerCase() === kind,
+        )
       if (cat) {
         // 首页 Top 分类卡片 → 默认当前账本,跟 OverviewPage 其它图表口径一致。
-        dispatchOpenDetailCategory(cat, { defaultScope: 'current' })
+        dispatchOpenDetailCategory(cat, { defaultScope: 'current', directOnly })
         return
       }
-      const params = new URLSearchParams({ q: trimmed })
+      const params = new URLSearchParams()
+      if (cid) {
+        params.set('category_sync_id', cid)
+        if (trimmed) params.set('category_name', trimmed)
+        if (directOnly) params.set('direct_only', 'true')
+      } else {
+        params.set('q', trimmed)
+      }
       if (activeLedgerId) params.set('ledger', activeLedgerId)
       navigate(`/app/transactions?${params.toString()}`)
     },

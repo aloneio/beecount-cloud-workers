@@ -1,3 +1,4 @@
+import type { AttachmentRef } from '@beecount/api-client'
 import type { ReadTag, WorkspaceTag, WorkspaceTransaction } from '@beecount/api-client'
 import {
   Dialog,
@@ -9,6 +10,7 @@ import {
 import { TransactionList } from '@beecount/web-features'
 
 import { useAuth } from '../../context/AuthContext'
+import { useShowTransactionTime } from '../../hooks/useShowTransactionTime'
 import type { DetailScope } from '../../lib/txDialogEvents'
 import { DetailScopeToggle } from './DetailScopeToggle'
 
@@ -30,8 +32,8 @@ interface Props {
   tagStatsById: Record<string, TagStats>
   onClose: () => void
   onLoadMore: (tagSyncId: string, offset: number) => void
-  onPreviewAttachment?: (ctx: unknown) => void
-  resolveAttachmentPreviewUrl?: (att: unknown) => string | null
+  onPreviewAttachment?: (refs: AttachmentRef[], startIndex: number) => Promise<void>
+  resolveAttachmentPreviewUrl?: (att: AttachmentRef) => Promise<string | null>
 }
 
 /** 点标签卡片弹出的详情:顶部标签色块 + 统计摘要 + 该标签下交易列表(无限加载)。 */
@@ -53,6 +55,7 @@ export function TagDetailDialog({
   const t = useT()
   const { profileMe } = useAuth()
   const noteDisplayMode = profileMe?.appearance?.note_display_mode ?? 'category'
+  const showTransactionTime = useShowTransactionTime()
   const stats = tag ? tagStatsById[tag.id] : null
   return (
     <Dialog open={Boolean(tag)} onOpenChange={(open) => !open && onClose()}>
@@ -103,6 +106,7 @@ export function TagDetailDialog({
                 emptyDescription={t('transactions.empty.forTag.desc')}
                 showLedger={scope === 'all'}
                 noteDisplayMode={noteDisplayMode}
+                showTransactionTime={showTransactionTime}
               />
             </div>
           </div>

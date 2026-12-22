@@ -1,3 +1,5 @@
+import { useEffect, useState } from 'react'
+
 import {
   Button,
   Dialog,
@@ -14,7 +16,8 @@ import { CategorySelector } from './CategorySelector'
 type CategoryPickerDialogProps = {
   open: boolean
   onClose: () => void
-  kind: 'expense' | 'income' | 'transfer'
+  kind: 'expense' | 'income'
+  onKindChange?: (kind: 'expense' | 'income') => void
   /** 候选行(已经按 use case 预过滤,例如父级选取时只传 level=1 + tx_count=0)。 */
   rows: readonly WorkspaceCategory[]
   iconPreviewUrlByFileId?: Record<string, string>
@@ -51,6 +54,7 @@ export function CategoryPickerDialog({
   open,
   onClose,
   kind,
+  onKindChange,
   rows,
   iconPreviewUrlByFileId,
   selectedId,
@@ -62,12 +66,40 @@ export function CategoryPickerDialog({
   columns = 4,
 }: CategoryPickerDialogProps) {
   const t = useT()
+  // 选项 B：点击有子分类的一级父分类时先高亮展开，同时在底部浮出主确认按钮
+  // 「使用「{name}」」，让用户一步选子类或点击主确认直接用父分类；切换支出/
+  // 收入或关闭弹窗时重置 draftParent，避免旧类型草稿残留。
+  const [draftParent, setDraftParent] = useState<WorkspaceCategory | null>(null)
+
+  useEffect(() => {
+    setDraftParent(null)
+  }, [open, kind])
+
+  const effectiveSelectedId = draftParent ? draftParent.id : selectedId
+
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) onClose() }}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
+        {onKindChange ? (
+          <div className="flex gap-2">
+            {(['expense', 'income'] as const).map((value) => (
+              <Button
+                key={value}
+                size="sm"
+                variant={kind === value ? 'default' : 'outline'}
+                onClick={() => {
+                  setDraftParent(null)
+                  onKindChange(value)
+                }}
+              >
+                {t(`enum.txType.${value}`)}
+              </Button>
+            ))}
+          </div>
+        ) : null}
         {/* `px-1 py-2` 给 CategorySelector 留出 ring 溢出空间 —— 选中态用
             `ring-2`(2px 外扩),还有 hasChildren 父级右下角徽章 `-bottom-1
             -right-1`(4px 外扩),裸 overflow 容器会把第一行 ring 顶部裁掉
@@ -77,11 +109,16 @@ export function CategoryPickerDialog({
           <CategorySelector
             kind={kind}
             rows={rows}
-            selectedId={selectedId}
+            selectedId={effectiveSelectedId}
             iconPreviewUrlByFileId={iconPreviewUrlByFileId}
             columns={columns}
             emptyText={emptyText}
-            onSelect={(cat) => {
+            onSelect={(cat, meta) => {
+              if (meta?.hasChildren) {
+                setDraftParent(cat)
+                return
+              }
+              setDraftParent(null)
               onSelect(cat)
               onClose()
             }}
@@ -92,6 +129,7 @@ export function CategoryPickerDialog({
             <Button
               variant="outline"
               onClick={() => {
+                setDraftParent(null)
                 onClear()
                 onClose()
               }}
@@ -102,6 +140,17 @@ export function CategoryPickerDialog({
           <Button variant="ghost" onClick={onClose}>
             {t('dialog.cancel')}
           </Button>
+          {draftParent ? (
+            <Button
+              onClick={() => {
+                onSelect(draftParent)
+                setDraftParent(null)
+                onClose()
+              }}
+            >
+              {t('categories.picker.useParent', { name: draftParent.name })}
+            </Button>
+          ) : null}
         </DialogFooter>
       </DialogContent>
     </Dialog>

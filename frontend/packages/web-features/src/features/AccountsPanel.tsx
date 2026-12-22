@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { AlertTriangle } from 'lucide-react'
 
 import {
   Button,
@@ -26,12 +27,17 @@ import type { AccountForm } from '../forms'
 import { accountDefaults } from '../forms'
 import {
   accountBalance,
+  creditCardAmounts,
   type AssetGroup,
   type AssetSummary,
   computeCurrencySummary,
   LIABILITY_TYPES,
   splitByCurrency
 } from '../lib/assetAggregation'
+import {
+  formatCreditCycleRange,
+  type CreditCardStatement
+} from '../lib/creditCardStatement'
 import { useSingleFlight } from '../lib/singleFlight'
 
 
@@ -57,6 +63,8 @@ type MobileStyleAssetsProps = {
   /** 账户隐藏(issue #240):底部「已隐藏」分区里,每张隐藏卡的快捷「恢复」
    *  按钮回调(不经编辑弹窗,直接 PATCH hidden=false)。不传则不渲染该按钮。 */
   onRestore?: (row: ReadAccount) => void
+  /** 信用卡本期账单派生摘要表(按 account.id 索引),供信用卡卡片展示本期应还与还款倒计时。 */
+  creditStatements?: Record<string, CreditCardStatement>
 }
 
 /**
@@ -76,7 +84,8 @@ function MobileStyleAssets({
   onClickAccount,
   onCreate,
   hideCurrencyCards = false,
-  onRestore
+  onRestore,
+  creditStatements
 }: MobileStyleAssetsProps) {
   const t = useT()
   // 多币种 → 每币种一张卡;单币种 → 维持原 hero + 饼图。底部列表小计是否带币种
@@ -208,6 +217,7 @@ function MobileStyleAssets({
                           : undefined
                       }
                       onClick={onClickAccount ? () => onClickAccount(row) : undefined}
+                      creditStatement={creditStatements?.[row.id] ?? null}
                     />
                   ))}
                 </div>
@@ -454,24 +464,15 @@ export function AssetsCompositionMini({
   approx?: boolean
 }) {
   const t = useT()
-  // 与 Overview AssetCompositionDonut 保持同一口径：
-  // - 中心「合计」= 所有资产类账户的带符号合计（透支/负余额会抵减资产）；
-  // - 饼图只展示正余额资产，负余额资产不能 abs() 后伪装成正资产切片；
-  // - 百分比分母 = 实际展示的正余额切片之和，因此不会因负余额抵减而出现 >100%。
-  const signedRows = groups
-    .filter((g) => !g.isLiability)
-    .map((g) => ({
-      type: g.type,
-      label: g.label,
-      color: g.color,
-      signed: g.subtotals.reduce((s, x) => s + x.value, 0)
-    }))
-  const data = signedRows
-    .filter((d) => d.signed > 0)
-    .map((d) => ({ ...d, value: d.signed }))
-  const assetTotal = signedRows.reduce((s, d) => s + d.signed, 0)
-  const shownAssetTotal = data.reduce((s, d) => s + d.value, 0)
-  const total = shownAssetTotal > 0 ? shownAssetTotal : 1
+  const data = groups.map((g) => ({
+    type: g.type,
+    label: g.type === 'credit_card' ? t('accounts.credit.overpayment') : g.label,
+    color: g.color,
+    value: g.positiveAssetTotal ?? (!g.isLiability ? Math.max(g.subtotals.reduce((s, x) => s + x.value, 0), 0) : 0)
+  })).filter((g) => g.value > 0)
+  const negativeAssets = groups.reduce((sum, g) => sum + (g.negativeAssetTotal ?? 0), 0)
+  const assetTotal = data.reduce((s, d) => s + d.value, 0)
+  const total = assetTotal > 0 ? assetTotal : 1
   // conic-gradient 分段
   let acc = 0
   const stops: string[] = []
@@ -496,6 +497,8 @@ export function AssetsCompositionMini({
       <div className="mb-3 text-[10px] font-semibold uppercase tracking-[0.22em] text-muted-foreground">
         {title ?? t('accounts.composition')}
       </div>
+      {negativeAssets < 0 ? <p className="mb-2 text-[11px] text-muted-foreground">
+        {t('accounts.negativeAssets', { value: negativeAssets.toFixed(2) })}</p> : null}
       {data.length === 0 ? (
         <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
           {t('accounts.empty.noData')}
@@ -513,7 +516,7 @@ export function AssetsCompositionMini({
             <div className="absolute inset-[18%] rounded-full bg-card" aria-hidden />
             <div className="absolute inset-0 flex flex-col items-center justify-center">
               <div className="text-[10px] uppercase tracking-wider text-muted-foreground">
-                {t('common.total')}
+                {t('accounts.positiveAssets')}
               </div>
               <div className="mt-0.5 flex items-baseline gap-0.5">
                 {approx ? (
@@ -532,7 +535,7 @@ export function AssetsCompositionMini({
           {/* legend */}
           <ul className="min-w-0 flex-1 space-y-1.5">
             {data.map((d) => {
-              const pct = shownAssetTotal > 0 ? (d.value / shownAssetTotal) * 100 : 0
+              const pct = assetTotal > 0 ? (d.value / assetTotal) * 100 : 0
               return (
                 <li key={d.type} className="flex items-center gap-2 text-xs">
                   <span
@@ -585,7 +588,8 @@ function BankCardTile({
   onEdit,
   onAdjustBalance,
   onDelete,
-  onClick
+  onClick,
+  creditStatement
 }: {
   row: ReadAccount & AccountStats
   color: string
@@ -595,6 +599,7 @@ function BankCardTile({
   onAdjustBalance?: () => void
   onDelete?: () => void
   onClick?: () => void
+  creditStatement?: CreditCardStatement | null
 }) {
   const t = useT()
   const currency = row.currency || 'CNY'
@@ -611,8 +616,22 @@ function BankCardTile({
   // 信用卡：按负债展示。已用 = max(0, -balance),可用 = 额度 - 已用(对齐 mobile）。
   const isCreditCard = accountType === 'credit_card'
   const ccLimit = typeof row.credit_limit === 'number' ? row.credit_limit : null
-  const ccOwed = Math.max(0, -displayBalance)
-  const ccAvailable = ccLimit !== null ? Math.max(0, ccLimit - ccOwed) : null
+  const ccAmounts = creditCardAmounts(displayBalance, ccLimit)
+  const ccDisplay = ccAmounts.overpayment > 0 ? ccAmounts.overpayment : ccAmounts.debt
+  const ccLabel = ccAmounts.overpayment > 0 ? 'accounts.credit.overpayment' : 'accounts.bankcard.currentOwed'
+  const ccAvailable = ccAmounts.estimatedAvailable
+  const hasBillingDay =
+    isCreditCard &&
+    typeof row.billing_day === 'number' &&
+    Number.isInteger(row.billing_day) &&
+    row.billing_day >= 1 &&
+    row.billing_day <= 31
+  const hasPaymentDueDay =
+    isCreditCard &&
+    typeof row.payment_due_day === 'number' &&
+    Number.isInteger(row.payment_due_day) &&
+    row.payment_due_day >= 1 &&
+    row.payment_due_day <= 31
 
   return (
     <div
@@ -707,38 +726,149 @@ function BankCardTile({
             />
           </div>
         ) : isCreditCard ? (
-          ccLimit !== null ? (
-            <div className="mt-auto grid grid-cols-3 gap-1 rounded-md bg-black/15 px-2 py-1.5 backdrop-blur-[1px]">
-              <StatCell
-                label={t('accounts.field.creditLimit')}
-                value={ccLimit}
-                currency={currency}
-              />
-              <StatCell
-                label={t('accounts.bankcard.creditUsed')}
-                value={ccOwed}
-                currency={currency}
-              />
-              <StatCell
-                label={t('accounts.bankcard.creditAvailable')}
-                value={ccAvailable as number}
-                currency={currency}
-              />
-            </div>
-          ) : (
-            <div className="mt-auto">
-              <div className="text-[9px] uppercase tracking-[0.15em] text-white/75">
-                {t('accounts.bankcard.currentOwed')}
+          <div className="mt-auto flex flex-col gap-1.5">
+            {!hasBillingDay ? (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-1.5 rounded-md border border-amber-200/90 bg-amber-300/95 px-2 py-1 text-[10px] font-medium text-amber-950 shadow-sm"
+              >
+                <span className="flex min-w-0 items-center gap-1 truncate font-semibold">
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{t('accounts.credit.statement.cardMissingBillingDay')}</span>
+                </span>
+                {canManage ? (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onEdit()
+                    }}
+                    className="shrink-0 rounded bg-amber-950/90 px-1.5 py-0.5 text-[10px] font-semibold text-amber-50 transition-colors hover:bg-amber-950"
+                  >
+                    {t('accounts.credit.statement.goSetBillingDay')} ›
+                  </button>
+                ) : null}
               </div>
-              <Amount
-                value={ccOwed}
-                currency={currency}
-                showCurrency
-                bold
-                className="mt-0.5 block text-[18px] leading-tight drop-shadow text-white"
-              />
-            </div>
-          )
+            ) : creditStatement ? (
+              <div className="flex items-end justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1 text-[9px] uppercase tracking-[0.12em] text-white/80">
+                    <span>{t('accounts.credit.statement.dueTitle')}</span>
+                    <span className="text-white/60">
+                      {formatCreditCycleRange(creditStatement.cycle)}
+                    </span>
+                  </div>
+                  {creditStatement.isPaidOff ? (
+                    <span className="mt-0.5 inline-block rounded bg-emerald-400/25 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-50 ring-1 ring-emerald-200/40">
+                      {t('accounts.credit.statement.paidOff')}
+                    </span>
+                  ) : (
+                    <Amount
+                      value={creditStatement.statementDue}
+                      currency={currency}
+                      showCurrency
+                      bold
+                      className="mt-0.5 block text-[15px] leading-tight drop-shadow text-white"
+                    />
+                  )}
+                </div>
+                {creditStatement.cycle.daysUntilDue !== null ? (
+                  <span
+                    className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-semibold tabular-nums ${
+                      creditStatement.cycle.daysUntilDue <= 3 && !creditStatement.isPaidOff
+                        ? 'bg-rose-500/80 text-white ring-1 ring-white/40'
+                        : 'bg-white/20 text-white/95'
+                    }`}
+                  >
+                    {creditStatement.cycle.daysUntilDue === 0
+                      ? t('accounts.credit.statement.dueToday')
+                      : t('accounts.credit.statement.daysLeft', {
+                          days: creditStatement.cycle.daysUntilDue
+                        })}
+                  </span>
+                ) : !hasPaymentDueDay ? (
+                  <button
+                    type="button"
+                    disabled={!canManage}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onEdit()
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-200/90 bg-amber-300/95 px-1.5 py-0.5 text-[9px] font-semibold text-amber-950 shadow-sm transition-colors hover:bg-amber-200 disabled:opacity-60"
+                  >
+                    <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                    <span>{t('accounts.credit.statement.cardMissingPaymentDueDay')}</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : !hasPaymentDueDay ? (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-1.5 rounded-md border border-amber-200/90 bg-amber-300/95 px-2 py-1 text-[10px] font-medium text-amber-950 shadow-sm"
+              >
+                <span className="flex min-w-0 items-center gap-1 truncate font-semibold">
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span className="truncate">{t('accounts.credit.statement.cardMissingPaymentDueDay')}</span>
+                </span>
+                {canManage ? (
+                  <button
+                    type="button"
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      onEdit()
+                    }}
+                    className="shrink-0 rounded bg-amber-950/90 px-1.5 py-0.5 text-[10px] font-semibold text-amber-50 transition-colors hover:bg-amber-950"
+                  >
+                    {t('accounts.credit.statement.goSetPaymentDueDay')} ›
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {ccLimit !== null ? (
+              <div className="grid grid-cols-3 gap-1 rounded-md bg-black/15 px-2 py-1.5 backdrop-blur-[1px]">
+                <StatCell
+                  label={t('accounts.field.creditLimit')}
+                  value={ccLimit}
+                  currency={currency}
+                />
+                <StatCell
+                  label={t(ccLabel)}
+                  value={ccDisplay}
+                  currency={currency}
+                />
+                <StatCell
+                  label={t('accounts.bankcard.creditAvailable')}
+                  value={ccAvailable as number}
+                  currency={currency}
+                />
+              </div>
+            ) : !creditStatement ? (
+              <div>
+                <div className="text-[9px] uppercase tracking-[0.15em] text-white/75">
+                  {t(ccLabel)}
+                </div>
+                <Amount
+                  value={ccDisplay}
+                  currency={currency}
+                  showCurrency
+                  bold
+                  className="mt-0.5 block text-[18px] leading-tight drop-shadow text-white"
+                />
+              </div>
+            ) : (
+              <div className="flex items-center justify-between rounded-md bg-black/15 px-2 py-1 text-[10px] text-white/85 backdrop-blur-[1px]">
+                <span className="text-white/70">{t(ccLabel)}</span>
+                <Amount
+                  value={ccDisplay}
+                  currency={currency}
+                  showCurrency={false}
+                  bold
+                  size="xs"
+                  className="text-white"
+                />
+              </div>
+            )}
+          </div>
         ) : hasStats ? (
           <div className="mt-auto grid grid-cols-3 gap-1 rounded-md bg-black/15 px-2 py-1.5 backdrop-blur-[1px]">
             <StatCell
@@ -956,13 +1086,12 @@ export function computeTypeGroups(rows: ReadAccount[], t: (k: string) => string)
   return ACCOUNT_ORDER.filter((type) => (buckets[type] || []).length > 0).map((type) => {
     const groupRows = (buckets[type] || []).slice().sort((a, b) => a.name.localeCompare(b.name))
     const isLiability = LIABILITY_TYPES.has(type)
-    // 小计带符号累加(与 computeCurrencySummary 同口径)——溢缴的卡会抵销欠款。
-    // 展示"共欠"时由渲染处对组合计取 abs,绝不逐账户 abs(否则 +10w 卡 + −20w 贷
-    // 会显示成欠 30w)。
+    // 信用卡“共欠”只汇总欠款；另一张卡的溢缴属于资产，不抵销这里的欠款。
     const byCur = new Map<string, number>()
     for (const r of groupRows) {
       const cur = (r.currency || 'CNY').toUpperCase()
-      byCur.set(cur, (byCur.get(cur) ?? 0) + accountBalance(r))
+      const balance = accountBalance(r)
+      byCur.set(cur, (byCur.get(cur) ?? 0) + (type === 'credit_card' ? Math.min(balance, 0) : balance))
     }
     return {
       type,
@@ -970,6 +1099,8 @@ export function computeTypeGroups(rows: ReadAccount[], t: (k: string) => string)
       color: TYPE_COLORS[type] || '#94a3b8',
       isLiability,
       rows: groupRows,
+      positiveAssetTotal: byCur.size > 1 ? undefined : type === 'loan' ? 0 : groupRows.reduce((sum, r) => sum + Math.max(accountBalance(r), 0), 0),
+      negativeAssetTotal: byCur.size > 1 ? undefined : isLiability ? 0 : groupRows.reduce((sum, r) => sum + Math.min(accountBalance(r), 0), 0),
       subtotals: [...byCur.entries()].map(([currency, value]) => ({ currency, value }))
     }
   })
@@ -1061,6 +1192,10 @@ type AccountsPanelProps = {
   /** 账户隐藏(issue #240):底部「已隐藏」分区每张卡的快捷「恢复」按钮回调。
    *  不传则该按钮不渲染(调用方尚未接线时零影响)。 */
   onRestore?: (row: ReadAccount) => void
+  /** 信用卡本期账单派生摘要表(按 account.id 索引)。 */
+  creditStatements?: Record<string, CreditCardStatement>
+  /** 外部命令式打开编辑弹窗（如详情弹窗点「去设置账单日 / 去设置还款日」）。 */
+  externalEditTrigger?: { seq: number; focusField?: 'billing_day' | 'payment_due_day' } | null
 }
 
 export function AccountsPanel({
@@ -1076,12 +1211,33 @@ export function AccountsPanel({
   onAdjustBalance,
   onClickAccount,
   hideCurrencyCards = false,
-  onRestore
+  onRestore,
+  creditStatements,
+  externalEditTrigger = null
 }: AccountsPanelProps) {
   const t = useT()
   const [open, setOpen] = useState(false)
   // #450 同款:保存请求返回前的连点会重复创建 —— 单飞守卫 + 按钮禁用。
   const { saving, guard } = useSingleFlight()
+
+  useEffect(() => {
+    if (!externalEditTrigger || externalEditTrigger.seq <= 0) return
+    setOpen(true)
+    const targetField = externalEditTrigger.focusField
+    if (!targetField) return
+    const timer = window.setTimeout(() => {
+      const targetId =
+        targetField === 'payment_due_day'
+          ? 'account-payment-due-day-input'
+          : 'account-billing-day-input'
+      const el = document.getElementById(targetId)
+      if (el instanceof HTMLInputElement) {
+        el.focus()
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    }, 80)
+    return () => window.clearTimeout(timer)
+  }, [externalEditTrigger])
 
   // 账户隐藏(issue #240):净资产 hero / 资产构成饼图按 D1 用全量 rows 计算
   // (隐藏不改「钱在哪」);只有「底部分组列表」拆成在用/已隐藏两部分展示。
@@ -1161,6 +1317,7 @@ export function AccountsPanel({
           onCreate={handleOpenCreate}
           hideCurrencyCards={hideCurrencyCards}
           onRestore={onRestore}
+          creditStatements={creditStatements}
         />
       )}
 
@@ -1197,6 +1354,7 @@ export function AccountsPanel({
                       next.credit_limit = ''
                       next.billing_day = ''
                       next.payment_due_day = ''
+                      next.billing_day_rule = 'next_cycle'
                     }
                     // 离开 bank_card / credit_card → 清空银行卡元信息
                     const wasBankOrCredit = form.account_type === 'bank_card' || form.account_type === 'credit_card'
@@ -1243,14 +1401,34 @@ export function AccountsPanel({
               </div>
             </div>
             <div className="space-y-1">
-              <Label>{t('accounts.table.init')}</Label>
+              <Label>{form.account_type === 'credit_card'
+                ? t(form.credit_balance_state === 'overpayment' ? 'accounts.credit.overpayment' : 'accounts.bankcard.currentOwed')
+                : t(form.editingId ? 'detail.stats.currentBalance' : 'accounts.table.init')}</Label>
+              {form.account_type === 'credit_card' && !form.editingId ? (
+                <Select value={form.credit_balance_state}
+                  onValueChange={(value) => onFormChange({ ...form, credit_balance_state: value as 'debt' | 'overpayment' })}>
+                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="debt">{t('accounts.bankcard.currentOwed')}</SelectItem>
+                    <SelectItem value="overpayment">{t('accounts.credit.overpayment')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              ) : null}
               <Input
-                placeholder={t('accounts.placeholder.initialBalance')}
+                aria-label={form.account_type === 'credit_card'
+                  ? t(form.credit_balance_state === 'overpayment' ? 'accounts.credit.overpayment' : 'accounts.bankcard.currentOwed')
+                  : t(form.editingId ? 'detail.stats.currentBalance' : 'accounts.table.init')}
+                placeholder={form.account_type === 'credit_card'
+                  ? t(form.credit_balance_state === 'overpayment' ? 'accounts.credit.overpayment' : 'accounts.bankcard.currentOwed')
+                  : t('accounts.placeholder.initialBalance')}
                 value={form.initial_balance}
+                readOnly={Boolean(form.editingId) && !VALUATION_TYPES_SET.has(form.account_type)}
                 onChange={(e) => onFormChange({ ...form, initial_balance: e.target.value })}
               />
             </div>
 
+            {form.editingId ? <p className="text-xs text-muted-foreground">{t('accounts.credit.editBalanceHint')}</p> : null}
+            {form.account_type === 'credit_card' ? <p className="text-xs text-muted-foreground">{t('accounts.credit.estimateHint')}</p> : null}
             {/* 信用卡专属:信用额度 + 账单日 + 还款日(对齐 mobile credit_card
                 section)。还款提醒是 mobile 本地 SharedPreferences 不走 server,
                 web 暂不支持。 */}
@@ -1271,8 +1449,9 @@ export function AccountsPanel({
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label>{t('accounts.field.billingDay')}</Label>
+                    <Label htmlFor="account-billing-day-input">{t('accounts.field.billingDay')}</Label>
                     <Input
+                      id="account-billing-day-input"
                       type="number"
                       inputMode="numeric"
                       min={1}
@@ -1283,8 +1462,9 @@ export function AccountsPanel({
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label>{t('accounts.field.paymentDueDay')}</Label>
+                    <Label htmlFor="account-payment-due-day-input">{t('accounts.field.paymentDueDay')}</Label>
                     <Input
+                      id="account-payment-due-day-input"
                       type="number"
                       inputMode="numeric"
                       min={1}
@@ -1295,6 +1475,53 @@ export function AccountsPanel({
                     />
                   </div>
                 </div>
+                {/* 账单日当天消费归属(与 App PR #701 同步):未设账单日时禁用 */}
+                {(() => {
+                  const billingDayNum = form.billing_day.trim() ? Number(form.billing_day) : null
+                  const hasValidBillingDay =
+                    billingDayNum !== null &&
+                    Number.isInteger(billingDayNum) &&
+                    billingDayNum >= 1 &&
+                    billingDayNum <= 31
+                  return (
+                    <div className="space-y-1.5 border-t border-border/40 pt-2.5">
+                      <Label>{t('accounts.credit.billingDayRule.title')}</Label>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {(['next_cycle', 'current_cycle'] as const).map((option) => {
+                          const active = form.billing_day_rule === option
+                          return (
+                            <button
+                              key={option}
+                              type="button"
+                              disabled={!hasValidBillingDay}
+                              onClick={() => onFormChange({ ...form, billing_day_rule: option })}
+                              className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                                active
+                                  ? 'border-primary bg-primary/10 text-primary'
+                                  : 'border-border/60 bg-background/60 text-muted-foreground hover:text-foreground'
+                              }`}
+                            >
+                              {option === 'next_cycle'
+                                ? t('accounts.credit.billingDayRule.nextCycle')
+                                : t('accounts.credit.billingDayRule.currentCycle')}
+                            </button>
+                          )
+                        })}
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-muted-foreground">
+                        {!hasValidBillingDay
+                          ? t('accounts.credit.billingDayRule.needDay')
+                          : form.billing_day_rule === 'current_cycle'
+                            ? t('accounts.credit.billingDayRule.currentCycleDesc', {
+                                day: billingDayNum
+                              })
+                            : t('accounts.credit.billingDayRule.nextCycleDesc', {
+                                day: billingDayNum
+                              })}
+                      </p>
+                    </div>
+                  )
+                })()}
               </div>
             ) : null}
 

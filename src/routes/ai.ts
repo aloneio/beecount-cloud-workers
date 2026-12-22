@@ -39,8 +39,11 @@ import { createHmac, randomUUID } from 'crypto';
 import { EmbeddingNotConfiguredError, embedQuery, getRagService } from '../services/rag-refresh';
 import type { RetrievedChunk } from '../services/rag-index';
 import { serverLogger } from '../lib/logger';
+import { httpErrorPayload, validationError } from '../lib/http-error';
 import { parseSafeExternalHttpsUrl, readResponseBodyLimited } from '../lib/external-url';
 import { bytesToBase64 } from '../lib/base64';
+import { buildAskMessages, buildParseTxImageMessages, buildParseTxTextMessages, type CategoryHierarchyHint } from '../services/ai/prompts';
+import { buildOwnerHierarchy, type CategoryRow } from '../lib/category-hierarchy';
 
 function nowUtc(): string {
   return new Date().toISOString();
@@ -69,14 +72,13 @@ interface AiConfig {
   [key: string]: unknown;
 }
 
-// ===========================
-// AI 客户端工具
-// ===========================
+export interface AiProviderPublic extends AiProvider {}
+export type AiConfigPublic = AiConfig;
 
 /**
  * 解析用户 AI 配置
  */
-function parseAiConfig(jsonStr: string | null): AiConfig {
+export function parseAiConfig(jsonStr: string | null): AiConfig {
   if (!jsonStr) return {};
   try {
     return JSON.parse(jsonStr) as AiConfig;
@@ -85,19 +87,40 @@ function parseAiConfig(jsonStr: string | null): AiConfig {
   }
 }
 
+/** 对齐原版 provider_client._resolve_provider_by_kind 的 NotConfigured 异常 */
+export class ProviderNotConfiguredError extends Error {}
+
 /**
- * 查找指定类型的 provider
+ * 解析指定类型的 provider —— 对齐原版 _resolve_provider_by_kind：
+ * 没配 / 不完整时按具体原因抛错（消息与原版一致）。
  */
-function findProvider(config: AiConfig, kind: 'text' | 'vision'): AiProvider | null {
+export function resolveProvider(aiConfigJson: string | null | undefined, kind: 'text' | 'vision'): AiProvider {
   const bindingKey = kind === 'text' ? 'textProviderId' : 'visionProviderId';
   const modelKey = kind === 'text' ? 'textModel' : 'visionModel';
-  
+
+  if (!aiConfigJson) throw new ProviderNotConfiguredError(`user has no ai_config (kind=${kind})`);
+
+  let cfg: unknown;
+  try {
+    cfg = JSON.parse(aiConfigJson);
+  } catch (exc) {
+    throw new ProviderNotConfiguredError(`ai_config_json invalid JSON: ${(exc as Error).message}`);
+  }
+  if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) {
+    throw new ProviderNotConfiguredError('ai_config not a dict');
+  }
+  const config = cfg as AiConfig;
+
   const providerId = config.binding?.[bindingKey];
-  if (!providerId || !config.providers) return null;
-  
-  const provider = config.providers.find(p => p.id === providerId);
-  if (!provider || !provider.apiKey || !provider.baseUrl) return null;
-  
+  if (!providerId) throw new ProviderNotConfiguredError(`${bindingKey} not bound`);
+
+  const providers = Array.isArray(config.providers) ? config.providers : [];
+  const provider = providers.find(p => p.id === providerId);
+  if (!provider) throw new ProviderNotConfiguredError(`provider '${providerId}' not found`);
+  if (!provider.apiKey) throw new ProviderNotConfiguredError(`provider '${providerId}' apiKey empty`);
+  if (!provider.baseUrl) throw new ProviderNotConfiguredError(`provider '${providerId}' baseUrl empty`);
+  if (!provider[modelKey]) throw new ProviderNotConfiguredError(`provider '${providerId}' ${modelKey} empty`);
+
   return provider;
 }
 
@@ -107,7 +130,7 @@ function findProvider(config: AiConfig, kind: 'text' | 'vision'): AiProvider | n
 const _REQUIRED_KEYS = new Set(['model', 'messages', 'stream']);
 const _MAX_PARAM_STRIPS = 3;
 
-function _rejectedParam(payload: Record<string, unknown>, statusCode: number, body: string): string | null {
+export function _rejectedParam(payload: Record<string, unknown>, statusCode: number, body: string): string | null {
   if (statusCode < 400) return null;
   // 1) 结构化: {"error": {"param": "temperature", ...}}
   try {
@@ -155,56 +178,112 @@ async function _postChatAdaptive(
   return response;
 }
 
+/** 对齐原版 JsonParseFailedError：携带 raw_content，供 AI_PARSE_FAILED 回传 LLM 原文 */
+export class JsonParseFailedError extends Error {
+  rawContent: string;
+  constructor(message: string, rawContent: string) {
+    super(message);
+    this.rawContent = rawContent;
+  }
+}
+
+/** 对齐原版 ChatProviderError 文案：timeout / network error（provider_client.py） */
+function _providerCallError(
+  exc: unknown, providerId: string, startedAt: number,
+): { error: Error; isTimeout: boolean } {
+  if (exc instanceof Error && (exc.name === 'TimeoutError' || exc.name === 'AbortError')) {
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+    return { error: new Error(`provider ${providerId} timed out after ${elapsed}s`), isTimeout: true };
+  }
+  const detail = exc instanceof Error ? exc.message : String(exc);
+  return { error: new Error(`network error: ${detail}`), isTimeout: false };
+}
+
 /**
- * 通用 AI API 调用（JSON 模式）
+ * 通用 AI API 调用（JSON 模式）—— 对齐原版 call_chat_json：
+ * - attempt 0：temperature=0.2 且带 response_format={"type":"json_object"}
+ * - 解析失败 / 超时重试 1 次：temperature=0.05 且去掉 response_format
+ * - 4xx / 网络错误不重试
+ * 返回原始 content（调用方自行 extractJson；JSON 模式已内部校验可解析）。
  */
-async function callAiChatJson(
+export async function callAiChatJson(
   baseUrl: string,
   apiKey: string,
   model: string,
   messages: Array<{ role: string; content: string | Array<unknown> }>,
   timeout: number = 30000,
   useJsonFormat: boolean = true,
-  maxTokens?: number
+  maxTokens?: number,
+  providerId?: string
 ): Promise<string> {
+  const pid = providerId ?? 'unknown';
   const url = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
-  
-  const body: Record<string, unknown> = {
-    model,
-    messages,
-    temperature: 0.2,
-  };
-  if (maxTokens !== undefined) {
-    body.max_tokens = maxTokens;
-  }
-  if (useJsonFormat) {
-    body.response_format = { type: 'json_object' };
-  }
-  
+
   const headers = {
     'Content-Type': 'application/json',
     'Authorization': `Bearer ${apiKey}`,
   };
 
-  const response = await _postChatAdaptive(url, headers, body, timeout);
-  
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`AI API error: ${response.status} - ${errorText.slice(0, 200)}`);
-  }
-  
-  const data = await response.json() as {
-    choices?: Array<{ message?: { content?: string } }>;
-    error?: { message?: string; code?: string | number; type?: string };
-  };
+  // JSON 模式：解析失败 / 超时允许重试（原版 max_retries=1）；纯文本单次
+  const maxRetries = useJsonFormat ? 1 : 0;
+  let lastExc: Error | null = null;
 
-  if (data.error) {
-    throw new Error(`AI API error: ${data.error.code || 'unknown'} - ${data.error.message || JSON.stringify(data.error)}`);
-  }
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const body: Record<string, unknown> = {
+      model,
+      messages,
+      // 对齐原版：重试轮降 temperature 抑制发散
+      temperature: attempt === 0 ? 0.2 : 0.05,
+    };
+    if (maxTokens !== undefined) body.max_tokens = maxTokens;
+    // attempt 0 带 response_format；重试轮去掉（兼容不支持的 provider / 网关）
+    if (useJsonFormat && attempt === 0) {
+      body.response_format = { type: 'json_object' };
+    }
 
-  // 对齐原版: data.get("choices", [{}])[0].get("message", {}).get("content", "")
-  const content = data.choices?.[0]?.message?.content ?? '';
-  return content;
+    const startedAt = Date.now();
+    let response: Response;
+    try {
+      response = await _postChatAdaptive(url, headers, body, timeout);
+    } catch (exc) {
+      const { error, isTimeout } = _providerCallError(exc, pid, startedAt);
+      if (!isTimeout) throw error; // network error：立即抛（不重试）
+      lastExc = error;
+      if (attempt < maxRetries) continue;
+      throw error;
+    }
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      // 对齐原版 call_chat_json：provider {id} returned {status}: {body[:200]}（不重试）
+      throw new Error(`provider ${pid} returned ${response.status}: ${errorText.slice(0, 200)}`);
+    }
+
+    const data = await response.json() as {
+      choices?: Array<{ message?: { content?: string } }>;
+      error?: { message?: string; code?: string | number; type?: string };
+    };
+
+    if (data.error) {
+      // 上游无独立 data.error 分支；沿用 provider 返回文案格式（限长 200）
+      const detail = String(data.error.message || JSON.stringify(data.error)).slice(0, 200);
+      throw new Error(`provider ${pid} returned ${response.status}: ${detail}`);
+    }
+
+    // 对齐原版: data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    const content = data.choices?.[0]?.message?.content ?? '';
+    if (!useJsonFormat) return content;
+
+    // 对齐原版 _try_parse_json：可解析即成功，否则记 last_exc 进下一轮
+    if (extractJson(content) !== null) return content;
+    lastExc = new JsonParseFailedError(
+      `LLM did not return parseable JSON (attempt ${attempt + 1}); raw[:120]='${content.slice(0, 120)}'`,
+      content,
+    );
+    serverLogger.warn('src.routers.ai', `[AI] call_chat_json json parse failed attempt=${attempt + 1} raw=${content.slice(0, 300)}`);
+  }
+  // 所有重试都解析失败
+  throw lastExc ?? new Error('unknown JSON parse failure');
 }
 
 /**
@@ -215,30 +294,39 @@ async function* streamAiChat(
   apiKey: string,
   model: string,
   messages: Array<{ role: string; content: string | Array<unknown> }>,
-  timeout: number = 30000
+  timeout: number = 30000,
+  providerId?: string
 ): AsyncGenerator<string> {
+  const pid = providerId ?? 'unknown';
   const url = parseSafeExternalHttpsUrl(`${baseUrl.replace(/\/$/, '')}/chat/completions`).toString();
   
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${apiKey}`,
-      'Accept': 'text/event-stream',
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      temperature: 0.3,
-      stream: true,
-    }),
-    signal: AbortSignal.timeout(timeout),
-    redirect: 'manual',
-  });
+  const startedAt = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`,
+        'Accept': 'text/event-stream',
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: 0.3,
+        stream: true,
+      }),
+      signal: AbortSignal.timeout(timeout),
+      redirect: 'manual',
+    });
+  } catch (exc) {
+    throw _providerCallError(exc, pid, startedAt).error;
+  }
   
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`AI API error: ${response.status} - ${errorText.slice(0, 200)}`);
+    // 对齐原版 stream_chat_completion：provider {id} returned {status}: {body[:200]}
+    throw new Error(`provider ${pid} returned ${response.status}: ${errorText.slice(0, 200)}`);
   }
   
   if (!response.body) {
@@ -284,7 +372,7 @@ async function* streamAiChat(
 /**
  * 从 LLM 输出中提取 JSON
  */
-function extractJson(text: string): unknown {
+export function extractJson(text: string): unknown {
   const blockMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/);
   if (blockMatch) {
     try {
@@ -320,18 +408,18 @@ const _ISO_CURRENCY_RE = /^[A-Z]{3}$/;
  * 唯一例外是裸 `$` → USD（实测 LLM 常把「45 美元」识别成 "$"；A$/C$/S$/HK$
  * 这些歧义写法提示本身就会带前缀）。`¥` 不映射 —— CNY 与 JPY 都写裸 ¥，
  * 猜错是 ~20 倍金额差，宁可退回账本主币种。 */
-function normalizeCurrency(raw: unknown): string {
+export function normalizeCurrency(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const code = raw.trim().toUpperCase();
   if (code === '$') return 'USD';
   return _ISO_CURRENCY_RE.test(code) ? code : '';
 }
 
-class SchemaInvalidError extends Error {}
+export class SchemaInvalidError extends Error {}
 
 /** 严格校验 LLM 输出：必须是 `{"tx_drafts": [...]}`。对齐原版 —— 不静默
  * 兼容其它结构（顶层 array / items key 等），兼容会让 prompt 漂移。 */
-function normalizeDrafts(result: unknown): Array<Record<string, unknown>> {
+export function normalizeDrafts(result: unknown): Array<Record<string, unknown>> {
   if (typeof result !== 'object' || result === null || Array.isArray(result)) {
     throw new SchemaInvalidError(
       `expected JSON object with \`tx_drafts\` key, got ${result === null ? 'null' : Array.isArray(result) ? 'array' : typeof result}`
@@ -373,26 +461,43 @@ function normalizeDrafts(result: unknown): Array<Record<string, unknown>> {
   return out;
 }
 
-/** 取当前账本的 category / account / 本位币（给 LLM hint）。对齐原版：
- * - category 排除「有子分类的父类」（父类是 grouping，不能作为交易分类）
+/** 取当前账本的 category / 层级 / account / 本位币（给 LLM hint）。对齐原版（#157）：
+ * - 开放「有子分类的一级父分类」直接记账：所有一级分类和二级子分类都是候选
+ * - categoryHierarchy 按类型分组为 [(一级分类, [二级子分类...])]，让 LLM 优先选子分类
  * - account 返回 (名称, 币种)，排除隐藏账户（#240）
  * - 没传 ledger_id → 跨账本聚合；本位币取「唯一账本的币种，否则 CNY」 */
-async function loadLedgerContext(
+export async function loadLedgerContext(
   db: D1Database,
   userId: string,
   ledgerId?: string | null,
-): Promise<{ categories: string[]; accounts: Array<[string, string | null]>; ledgerCurrency: string }> {
+): Promise<{
+  categories: string[];
+  categoryHierarchy: CategoryHierarchyHint;
+  accounts: Array<[string, string | null]>;
+  ledgerCurrency: string;
+}> {
   const fallback = 'CNY';
   let ledgerIntIds: string[] = [];
   let ledgerCurrency = fallback;
+  // 字典归属：单账本共享时用 owner（对齐原版 get_accessible_ledger_by_external_id 覆写）
+  let dictionaryOwner = userId;
 
   if (ledgerId) {
     const ledger = await db
-      .prepare('SELECT id, currency FROM ledgers WHERE user_id = ? AND external_id = ?')
-      .bind(userId, ledgerId)
-      .first<{ id: string; currency: string | null }>();
-    if (!ledger) return { categories: [], accounts: [], ledgerCurrency: fallback };
+      .prepare(
+        `SELECT l.id, l.user_id, l.currency FROM ledgers l
+         LEFT JOIN ledger_members lm ON l.id = lm.ledger_id
+         WHERE l.external_id = ? AND (l.user_id = ? OR lm.user_id = ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM sync_changes sc
+             WHERE sc.ledger_id = l.id AND sc.entity_type = 'ledger_snapshot' AND sc.action = 'delete')
+         LIMIT 1`
+      )
+      .bind(ledgerId, userId, userId)
+      .first<{ id: string; user_id: string; currency: string | null }>();
+    if (!ledger) return { categories: [], categoryHierarchy: {}, accounts: [], ledgerCurrency: fallback };
     ledgerIntIds = [ledger.id];
+    dictionaryOwner = ledger.user_id;
     ledgerCurrency = (ledger.currency || fallback).trim().toUpperCase();
   } else {
     const all = await db
@@ -405,27 +510,58 @@ async function loadLedgerContext(
       : fallback;
   }
 
-  if (ledgerIntIds.length === 0) return { categories: [], accounts: [], ledgerCurrency };
+  if (ledgerIntIds.length === 0) return { categories: [], categoryHierarchy: {}, accounts: [], ledgerCurrency };
 
-  // category 是 user-global，按 user_id 拉（跨 ledger 统一）
-  const catRows = await db
-    .prepare('SELECT name, parent_name FROM user_category_projection WHERE user_id = ?')
-    .bind(userId)
-    .all<{ name: string | null; parent_name: string | null }>();
-  const parentNamesWithChildren = new Set(
-    catRows.results.filter((c) => c.parent_name).map((c) => c.parent_name as string)
-  );
+  // category 是 user-global，按 owner 拉（共享账本用 owner 字典；跨 ledger 统一）。
+  // SELECT * 不依赖列清单：缺 parent_* 列的历史库/测试夹具按无层级处理
+  const categoryRows = (await db
+    .prepare('SELECT * FROM user_category_projection WHERE user_id = ?')
+    .bind(dictionaryOwner)
+    .all<CategoryRow>()).results;
   const selectableCats = new Set<string>();
-  for (const c of catRows.results) {
-    if (!c.name) continue;
-    if (c.parent_name) selectableCats.add(c.name);
-    else if (!parentNamesWithChildren.has(c.name)) selectableCats.add(c.name);
+  for (const c of categoryRows) {
+    const name = (c.name ?? '').trim();
+    if (name) selectableCats.add(name);
   }
 
-  // account 排除隐藏（#240）：隐藏账户不作为新交易记账目标
+  // 层级提示（对齐原版 _build_category_hierarchy_hint）：一级分类按 (sort_order, name) 排序，
+  // 子分类挂在所属一级下；未挂到已知根上的历史孤立行单独兜底
+  const hierarchy = buildOwnerHierarchy(categoryRows);
+  const categoryHierarchy: CategoryHierarchyHint = {};
+  const sortKey = (row: CategoryRow): [number, string] => [row.sort_order ?? 0, (row.name ?? '').toLowerCase()];
+  const bySort = (a: CategoryRow, b: CategoryRow): number => {
+    const [sa, na] = sortKey(a);
+    const [sb, nb] = sortKey(b);
+    return sa - sb || (na < nb ? -1 : na > nb ? 1 : 0);
+  };
+  const attachedChildSyncIds = new Set<string>();
+  const roots = categoryRows
+    .filter((r) => (r.name ?? '').trim() && !(r.sync_id && hierarchy.parentBySyncId.has(r.sync_id)))
+    .sort(bySort);
+  for (const root of roots) {
+    const kind = (root.kind || 'expense').trim() || 'expense';
+    const children = (hierarchy.childrenByParentSyncId.get(root.sync_id ?? '') ?? [])
+      .filter((ch) => (ch.name ?? '').trim())
+      .sort(bySort);
+    for (const child of children) if (child.sync_id) attachedChildSyncIds.add(child.sync_id);
+    const list = categoryHierarchy[kind] ?? [];
+    list.push([(root.name ?? '').trim(), children.map((ch) => (ch.name ?? '').trim())]);
+    categoryHierarchy[kind] = list;
+  }
+  for (const row of [...categoryRows].sort(bySort)) {
+    if (!(row.name ?? '').trim()) continue;
+    if (row.sync_id && attachedChildSyncIds.has(row.sync_id)) continue;
+    if (roots.includes(row)) continue;
+    const kind = (row.kind || 'expense').trim() || 'expense';
+    const list = categoryHierarchy[kind] ?? [];
+    list.push([(row.name ?? '').trim(), []]);
+    categoryHierarchy[kind] = list;
+  }
+
+  // account 排除隐藏（#240）：隐藏账户不作为新交易记账目标；共享账本用 owner 账户
   const acctRows = await db
     .prepare('SELECT name, currency, hidden FROM user_account_projection WHERE user_id = ?')
-    .bind(userId)
+    .bind(dictionaryOwner)
     .all<{ name: string | null; currency: string | null; hidden: number | null }>();
   const acctSet = new Map<string, string | null>();
   for (const a of acctRows.results) {
@@ -435,40 +571,30 @@ async function loadLedgerContext(
   }
   const accounts = [...acctSet.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 
-  return { categories: [...selectableCats].sort(), accounts, ledgerCurrency };
-}
-
-/** CURRENCY_HINT 提示行（对齐原版 _format_currency_hint）：报主币种；
- * 有外币账户时额外列出。 */
-function formatCurrencyHint(accounts: Array<[string, string | null]>, ledgerCurrency: string): string {
-  const base = (ledgerCurrency || 'CNY').trim().toUpperCase();
-  const others = [...new Set(accounts.map(([, c]) => c).filter((c): c is string => !!c && c !== base))].sort();
-  let line = `账本主币种:${base}`;
-  if (others.length) line += `;账本内已有外币账户:${others.join('、')}`;
-  return line;
+  return { categories: [...selectableCats].sort(), categoryHierarchy, accounts, ledgerCurrency };
 }
 
 // ===========================
 // Schema 定义
 // ===========================
 
-const AiAskSchema = z.object({
+export const AiAskSchema = z.object({
   query: z.string().min(1).max(4000),
   locale: z.string().regex(/^(zh|zh-CN|zh-TW|en)$/).default('zh'),
 });
 
 // 对齐原版：parse-tx-image 收 multipart FormData，parse-tx-text 收 JSON
-const AiParseTxTextSchema = z.object({
+export const AiParseTxTextSchema = z.object({
   text: z.string().min(1).max(5000),
   ledger_id: z.string().optional(),
   locale: z.string().optional(),
 });
 
-const AiTestProviderSchema = z.object({
+export const AiTestProviderSchema = z.object({
   provider: z.union([
     z.string(),
     z.object({
-      id: z.string(),
+      id: z.string().optional(),
       apiKey: z.string(),
       baseUrl: z.string(),
       textModel: z.string().optional(),
@@ -483,7 +609,7 @@ const AiTestProviderSchema = z.object({
   base_url: z.string().optional(),
 });
 
-const AiSpeechToTextSchema = z.object({
+export const AiSpeechToTextSchema = z.object({
   audio_data: z.string().optional(),
   audio_url: z.string().optional(),
   language: z.string().optional(),
@@ -529,51 +655,6 @@ aiRouter.get('/docs-index/status', async (c) => {
 //       拼 prompt → 流式 chat → SSE chunk/sources/done
 // ---------------------------------------------------------------------------
 
-const _SYSTEM_ZH = `你是 BeeCount(蜜蜂记账)的助手,只基于下面提供的「相关文档」回答用户的问题。
-
-规则:
-1. **必须用中文回答**,即使相关文档是英文也要翻译成中文输出。
-2. 文档里没明确说的,直接回答「文档里没找到相关说明」,不要编造、不要发挥。
-3. 答案要简洁直接 — 步骤类问题给编号步骤;概念类问题用一两句话解释。
-4. 不要在答案末尾列引用来源(系统会自动贴)。
-5. 不要在中文输出里夹杂英文短语,除非是专有名词(如 PIN / 2FA)。
-6. 如果用户问跟 BeeCount / 记账无关,就说「这个问题不在我能回答的范围内」。`;
-
-const _SYSTEM_EN = `You are the assistant for BeeCount, a personal finance app. Answer ONLY based on the
-"Relevant Docs" provided below.
-
-Rules:
-1. **You MUST answer in English**, even if the relevant docs are in Chinese — translate
-   them to English in your reply.
-2. If the docs don't clearly say something, answer "Sorry, the docs don't cover this"
-   instead of making things up.
-3. Be concise. Step-by-step for how-to questions; one or two sentences for concept questions.
-4. Don't list source references at the end (the system appends them automatically).
-5. Don't mix Chinese characters into English output unless quoting a UI label that exists
-   only in Chinese.
-6. If the user asks something unrelated to BeeCount / personal finance, reply "That's outside
-   what I can answer".`;
-
-function buildAskMessages(query: string, chunks: RetrievedChunk[], lang: string): Array<{ role: string; content: string }> {
-  const system = lang.startsWith('zh') ? _SYSTEM_ZH : _SYSTEM_EN;
-  const parts: string[] = [];
-  chunks.forEach((c, i) => {
-    let header = `### [${i + 1}] ${c.chunk.doc_title}`;
-    if (c.chunk.section) header += ` — ${c.chunk.section}`;
-    parts.push(`${header}\n${c.chunk.content.trim()}`);
-  });
-  const docsBlock = parts.length > 0
-    ? parts.join('\n\n')
-    : (lang.startsWith('zh') ? '(没找到相关文档)' : '(no relevant docs found)');
-  const userContent = lang.startsWith('zh')
-    ? `## 相关文档\n\n${docsBlock}\n\n## 用户问题\n\n${query}`
-    : `## Relevant Docs\n\n${docsBlock}\n\n## User Question\n\n${query}`;
-  return [
-    { role: 'system', content: system },
-    { role: 'user', content: userContent },
-  ];
-}
-
 function sseEvent(eventType: string, data: unknown): string {
   return `data: ${JSON.stringify({ type: eventType, ...(typeof data === 'object' && data !== null ? data : { value: data }) })}\n\n`;
 }
@@ -589,24 +670,25 @@ aiRouter.post('/ask', zValidator('json', AiAskSchema), async (c) => {
     .bind(userId)
     .first<{ ai_config_json: string | null }>();
 
-  const aiConfig = parseAiConfig(profile?.ai_config_json ?? null);
-  const provider = findProvider(aiConfig, 'text');
-
-  if (!provider || !provider.textModel) {
+  let provider: AiProvider;
+  try {
+    provider = resolveProvider(profile?.ai_config_json, 'text');
+  } catch (exc) {
+    // 对齐原版：NoChatProviderError → 400 + dict detail（message=str(exc)）
     return c.json({
+      ...httpErrorPayload(400, (exc as Error).message, c.req.header('cf-ray') || ''),
       error_code: 'AI_NO_CHAT_PROVIDER',
-      message: 'AI provider not configured. Please configure AI provider in settings.',
     }, 400);
   }
-
   // 2. 索引可用性检查 — 不可用直接 503，不进 stream
   const service = getRagService(c.env);
   await service.init();
   const docsIdx = service.getIndex(req.locale);
   if (!docsIdx || docsIdx.is_empty) {
+    // 对齐原版：503 + dict detail（message 带 !r 引号）
     return c.json({
+      ...httpErrorPayload(503, `docs index for lang='${req.locale}' not loaded; check server data dir`, c.req.header('cf-ray') || ''),
       error_code: 'AI_DOCS_INDEX_EMPTY',
-      message: `docs index for lang=${req.locale!} not loaded; run admin refresh first`,
     }, 503);
   }
 
@@ -616,9 +698,10 @@ aiRouter.post('/ask', zValidator('json', AiAskSchema), async (c) => {
     qvec = await embedQuery(c.env, req.query);
   } catch (err) {
     if (err instanceof EmbeddingNotConfiguredError) {
+      // 对齐原版：503 + dict detail message=str(exc)
       return c.json({
+        ...httpErrorPayload(503, err.message, c.req.header('cf-ray') || ''),
         error_code: 'AI_EMBEDDING_UNAVAILABLE',
-        message: err.message,
       }, 503);
     }
     throw err;
@@ -647,7 +730,9 @@ aiRouter.post('/ask', zValidator('json', AiAskSchema), async (c) => {
           provider.baseUrl,
           provider.apiKey,
           provider.textModel!,
-          messages
+          messages,
+          30000,
+          provider.id
         )) {
           controller.enqueue(encoder.encode(sseEvent('chunk', { text: chunk })));
         }
@@ -696,21 +781,31 @@ aiRouter.post('/parse-tx-image', async (c) => {
   const locale = (formData.get('locale') as string | null) || 'zh';
 
   if (!imageFile) {
-    return c.json({ error: { code: 'AI_IMAGE_TYPE_INVALID', message: 'image file is required' } }, 400);
+    // 对齐原版 File(...) 必填：缺失 → 422 验证 envelope
+    return validationError(c, [{
+      type: 'missing',
+      loc: ['body', 'image'],
+      msg: 'Field required',
+      input: null,
+    }]);
   }
 
   // 2. 校验 mime + size（对齐原版 5MB / jpg-png-webp-gif）
   const mime = (imageFile.type || '').toLowerCase();
   const _ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
   if (!_ALLOWED_MIMES.has(mime)) {
+    // 对齐原版：message 带 {mime!r} 引号 + sorted(_ALLOWED_MIMES) 列表
     return c.json({
-      error: { code: 'AI_IMAGE_TYPE_INVALID', message: `unsupported image type: ${mime!}; allowed: jpeg/png/webp/gif` },
+      ...httpErrorPayload(400, `unsupported image type: '${mime}'; allowed: ['image/gif', 'image/jpeg', 'image/png', 'image/webp']`, c.req.header('cf-ray') || ''),
+      error_code: 'AI_IMAGE_TYPE_INVALID',
     }, 400);
   }
   const _MAX_IMAGE_BYTES = 5 * 1024 * 1024;
   if (imageFile.size > _MAX_IMAGE_BYTES) {
+    // 对齐原版：413 + dict detail message
     return c.json({
-      error: { code: 'AI_IMAGE_TOO_LARGE', message: `image size ${imageFile.size} exceeds 5MB` },
+      ...httpErrorPayload(413, `image size ${imageFile.size} exceeds 5MB`, c.req.header('cf-ray') || ''),
+      error_code: 'AI_IMAGE_TOO_LARGE',
     }, 413);
   }
   const imageBytes = new Uint8Array(await imageFile.arrayBuffer());
@@ -721,65 +816,86 @@ aiRouter.post('/parse-tx-image', async (c) => {
     .bind(userId)
     .first<{ ai_config_json: string | null }>();
   const aiConfig = parseAiConfig(profile?.ai_config_json ?? null);
-  const provider = findProvider(aiConfig, 'vision');
-  if (!provider || !provider.visionModel) {
+  let provider: AiProvider;
+  try {
+    provider = resolveProvider(profile?.ai_config_json, 'vision');
+  } catch (exc) {
+    // 对齐原版：NoVisionProviderError → 400 + dict detail（message=str(exc)）
     return c.json({
-      error: { code: 'AI_NO_VISION_PROVIDER', message: 'Vision AI provider not configured. Please configure AI provider with vision model.' },
+      ...httpErrorPayload(400, (exc as Error).message, c.req.header('cf-ray') || ''),
+      error_code: 'AI_NO_VISION_PROVIDER',
     }, 400);
   }
 
   // 4. 取 ledger 上下文（categories + accounts 带币种 + 本位币）
-  const { categories, accounts, ledgerCurrency } = await loadLedgerContext(db, userId, ledgerId);
+  const { categories, categoryHierarchy: imageHierarchy, accounts, ledgerCurrency } = await loadLedgerContext(db, userId, ledgerId);
 
-  // 5. 拼 prompt（多币种：schema 含 currency + CURRENCY_HINT 上下文）
+  // 5. 拼 prompt（多币种：schema 含 currency + CURRENCY_HINT 上下文；支持用户
+  //    自定义模板 ai_config_json.parseTxImagePrompt，对齐原版 get_user_custom_prompt）
   const imageDataUrl = `data:${mime};base64,${bytesToBase64(imageBytes)}`;
-  const systemPrompt = `你是一个专业的记账助手。请分析图片中的内容，提取交易信息。
+  const messages = buildParseTxImageMessages({
+    categories,
+    categoryHierarchy: imageHierarchy,
+    accounts,
+    ledgerCurrency,
+    now: new Date(),
+    locale,
+    imageDataUrl,
+    customPromptTemplate: (aiConfig as Record<string, unknown>).parseTxImagePrompt as string | null,
+  });
 
-请返回 JSON 格式：
-{"tx_drafts": [{"type": "expense|income|transfer", "amount": 金额数字, "category_name": "分类名", "account_name": "账户名", "from_account_name": "转账转出账户", "to_account_name": "转账转入账户", "happened_at": "YYYY-MM-DD", "note": "备注", "currency": "币种", "tags": ["标签"], "confidence": "high|medium|low"}]}
-
-${formatCurrencyHint(accounts, ledgerCurrency)}
-账本可用类目:${categories.length ? categories.join(', ') : '(无 — category_name 留空)'}
-账本可用账户:${accounts.length ? accounts.map(([name, ccy]) => ccy ? `${name}(${ccy})` : name).join(', ') : '(无 — account_name 留空)'}
-
-规则：
-- 金额必须是数字，不是字符串
-- 如果是支出，返回 type: "expense"；收入 "income"；转账 "transfer"
-- currency 必须是 3 位大写 ISO 4217 代码(不要填货币符号或中文名)：美元/$ → USD,日元/円 → JPY,欧元/€ → EUR,英镑/£ → GBP,港币 → HKD,新台币 → TWD,韩元 → KRW,泰铢 → THB
-- 与账本主币种(${ledgerCurrency})相同时 currency 留 ""；图片里出现任何外币说法(中文名/符号/代码都算)就必须填，别漏
-- 例:「花了 45 美元」→ "USD"；「1200 日元」→ "JPY"；「星巴克 $6.5」→ "USD"
-- 如果无法识别，返回空的 tx_drafts 数组`;
-
-  const messages: Array<{ role: string; content: string | Array<unknown> }> = [
-    { role: 'system', content: systemPrompt },
-    {
-      role: 'user',
-      content: [
-        { type: 'text', text: '请分析这张图片提取交易信息。' },
-        { type: 'image_url', image_url: { url: imageDataUrl } },
-      ],
-    },
-  ];
-
-  // 6. 调 vision LLM
-  let drafts: Array<Record<string, unknown>>;
+  // 6. 调 vision LLM（对齐原版三分支：provider 错误 / JSON 解析失败 / schema 不对）
+  let content: string;
   try {
-    const content = await callAiChatJson(
+    content = await callAiChatJson(
       provider.baseUrl,
       provider.apiKey,
-      provider.visionModel,
-      messages
+      provider.visionModel!,
+      messages,
+      30000,
+      true,
+      undefined,
+      provider.id
     );
-    const parsed = extractJson(content);
-    drafts = normalizeDrafts(parsed);
   } catch (err) {
-    if (err instanceof SchemaInvalidError) {
+    if (err instanceof JsonParseFailedError) {
+      // 对齐原版 JsonParseFailedError → 422 AI_PARSE_FAILED（message 截 200，raw 回传 1000）
       return c.json({
-        error: { code: 'AI_SCHEMA_INVALID', message: (err as Error).message, raw: String((err as Error).message).slice(0, 1000) },
+        ...httpErrorPayload(422, err.message.slice(0, 200), c.req.header('cf-ray') || ''),
+        error_code: 'AI_PARSE_FAILED',
+        raw: err.rawContent.slice(0, 1000),
       }, 422);
     }
+    // 对齐原版 ChatProviderError → 502 AI_PROVIDER_ERROR
     const errorMsg = err instanceof Error ? err.message : 'AI parsing failed';
-    return c.json({ error: { code: 'AI_PROVIDER_ERROR', message: errorMsg.slice(0, 200) } }, 502);
+    return c.json({
+      ...httpErrorPayload(502, errorMsg.slice(0, 200), c.req.header('cf-ray') || ''),
+      error_code: 'AI_PROVIDER_ERROR',
+    }, 502);
+  }
+
+  // callAiChatJson 在 JSON 模式下已内部校验可解析（对齐原版 call_chat_json）
+  const parsed = extractJson(content);
+  if (parsed === null) {
+    // 防御兜底：理论上不可达（解析失败已在 callAiChatJson 内重试并抛 JsonParseFailedError）
+    return c.json({
+      ...httpErrorPayload(422, `LLM did not return parseable JSON; raw[:120]='${content.slice(0, 120)}'`, c.req.header('cf-ray') || ''),
+      error_code: 'AI_PARSE_FAILED',
+      raw: content.slice(0, 1000),
+    }, 422);
+  }
+
+  let drafts: Array<Record<string, unknown>>;
+  try {
+    drafts = normalizeDrafts(parsed);
+  } catch (err) {
+    if (!(err instanceof SchemaInvalidError)) throw err;
+    // 对齐原版：raw = 解析成功但 schema 不对的 JSON dump（限长 1000）
+    return c.json({
+      ...httpErrorPayload(422, (err as Error).message, c.req.header('cf-ray') || ''),
+      error_code: 'AI_SCHEMA_INVALID',
+      raw: JSON.stringify(parsed).slice(0, 1000),
+    }, 422);
   }
 
   // 7. 缓存 image bytes（R2 优先，无 R2 则用 S3）
@@ -830,57 +946,86 @@ aiRouter.post('/parse-tx-text', zValidator('json', AiParseTxTextSchema), async (
     .bind(userId)
     .first<{ ai_config_json: string | null }>();
   const aiConfig = parseAiConfig(profile?.ai_config_json ?? null);
-  const provider = findProvider(aiConfig, 'text');
-  if (!provider || !provider.textModel) {
+  let provider: AiProvider;
+  try {
+    provider = resolveProvider(profile?.ai_config_json, 'text');
+  } catch (exc) {
+    // 对齐原版：NoChatProviderError → 400 + dict detail（message=str(exc)）
     return c.json({
-      error: { code: 'AI_NO_CHAT_PROVIDER', message: 'AI provider not configured. Please configure AI provider in settings.' },
+      ...httpErrorPayload(400, (exc as Error).message, c.req.header('cf-ray') || ''),
+      error_code: 'AI_NO_CHAT_PROVIDER',
     }, 400);
   }
 
   // 取 ledger 上下文（categories + accounts 带币种 + 本位币）
-  const { categories, accounts, ledgerCurrency } = await loadLedgerContext(db, userId, req.ledger_id);
+  const { categories, categoryHierarchy: textHierarchy, accounts, ledgerCurrency } = await loadLedgerContext(db, userId, req.ledger_id);
 
-  const systemPrompt = `你是一个专业的记账助手。请分析用户的文字描述，提取交易信息。
+  // 拼 prompt（对齐原版 build_parse_tx_text_messages；支持 ai_config_json.parseTxTextPrompt）
+  const messages = buildParseTxTextMessages({
+    text: req.text,
+    categories,
+    categoryHierarchy: textHierarchy,
+    accounts,
+    ledgerCurrency,
+    now: new Date(),
+    locale,
+    customPromptTemplate: (aiConfig as Record<string, unknown>).parseTxTextPrompt as string | null,
+  });
 
-请返回 JSON 格式：
-{"tx_drafts": [{"type": "expense|income|transfer", "amount": 金额数字, "category_name": "分类名", "account_name": "账户名", "from_account_name": "转账转出账户", "to_account_name": "转账转入账户", "happened_at": "YYYY-MM-DD", "note": "备注", "currency": "币种", "tags": ["标签"], "confidence": "high|medium|low"}]}
-
-${formatCurrencyHint(accounts, ledgerCurrency)}
-账本可用类目:${categories.length ? categories.join(', ') : '(无 — category_name 留空)'}
-账本可用账户:${accounts.length ? accounts.map(([name, ccy]) => ccy ? `${name}(${ccy})` : name).join(', ') : '(无 — account_name 留空)'}
-
-规则：
-- 金额必须是数字，不是字符串
-- 尝试识别支出/收入/转账
-- 如果金额不明确，根据语境推断
-- currency 必须是 3 位大写 ISO 4217 代码(不要填货币符号或中文名)：美元/$ → USD,日元/円 → JPY,欧元/€ → EUR,英镑/£ → GBP,港币 → HKD,新台币 → TWD,韩元 → KRW,泰铢 → THB
-- 与账本主币种(${ledgerCurrency})相同时 currency 留 ""；原文出现任何外币说法(中文名/符号/代码都算)就必须填，别漏
-- 例:「花了 45 美元」→ "USD"；「1200 日元」→ "JPY"；「星巴克 $6.5」→ "USD"`;
-
-  const messages: Array<{ role: string; content: string }> = [
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: `${req.text}\n\nlocale: ${locale}` },
-  ];
-
+  // 对齐原版三分支：provider 错误 / JSON 解析失败 / schema 不对
+  let content: string;
   try {
-    const content = await callAiChatJson(
+    content = await callAiChatJson(
       provider.baseUrl,
       provider.apiKey,
-      provider.textModel,
-      messages
+      provider.textModel!,
+      messages,
+      30000,
+      true,
+      undefined,
+      provider.id
     );
-    const parsed = extractJson(content);
-    const drafts = normalizeDrafts(parsed);
-    return c.json({ tx_drafts: drafts });
   } catch (err) {
-    if (err instanceof SchemaInvalidError) {
+    if (err instanceof JsonParseFailedError) {
+      // 对齐原版 JsonParseFailedError → 422 AI_PARSE_FAILED（message 截 200，raw 回传 1000）
       return c.json({
-        error: { code: 'AI_SCHEMA_INVALID', message: (err as Error).message, raw: String((err as Error).message).slice(0, 1000) },
+        ...httpErrorPayload(422, err.message.slice(0, 200), c.req.header('cf-ray') || ''),
+        error_code: 'AI_PARSE_FAILED',
+        raw: err.rawContent.slice(0, 1000),
       }, 422);
     }
+    // 对齐原版 ChatProviderError → 502 AI_PROVIDER_ERROR
     const errorMsg = err instanceof Error ? err.message : 'AI parsing failed';
-    return c.json({ error: { code: 'AI_PROVIDER_ERROR', message: errorMsg.slice(0, 200) } }, 502);
+    return c.json({
+      ...httpErrorPayload(502, errorMsg.slice(0, 200), c.req.header('cf-ray') || ''),
+      error_code: 'AI_PROVIDER_ERROR',
+    }, 502);
   }
+
+  // callAiChatJson 在 JSON 模式下已内部校验可解析（对齐原版 call_chat_json）
+  const parsed = extractJson(content);
+  if (parsed === null) {
+    // 防御兜底：理论上不可达（解析失败已在 callAiChatJson 内重试并抛 JsonParseFailedError）
+    return c.json({
+      ...httpErrorPayload(422, `LLM did not return parseable JSON; raw[:120]='${content.slice(0, 120)}'`, c.req.header('cf-ray') || ''),
+      error_code: 'AI_PARSE_FAILED',
+      raw: content.slice(0, 1000),
+    }, 422);
+  }
+
+  let drafts: Array<Record<string, unknown>>;
+  try {
+    drafts = normalizeDrafts(parsed);
+  } catch (err) {
+    if (!(err instanceof SchemaInvalidError)) throw err;
+    // 对齐原版：raw = 解析成功但 schema 不对的 JSON dump（限长 1000）
+    return c.json({
+      ...httpErrorPayload(422, (err as Error).message, c.req.header('cf-ray') || ''),
+      error_code: 'AI_SCHEMA_INVALID',
+      raw: JSON.stringify(parsed).slice(0, 1000),
+    }, 422);
+  }
+  return c.json({ tx_drafts: drafts });
 });
 
 // ---------------------------------------------------------------------------
@@ -967,13 +1112,14 @@ async function _testSpeech(baseUrl: string, apiKey: string, model: string, timeo
 
   if (!response.ok) {
     const errText = await response.text();
-    throw new Error(`AI API error: ${response.status} - ${errText.slice(0, 200)}`);
+    // 对齐原版 test_provider._UpstreamHTTPError：error_message = "{status}: {body[:200]}"
+    throw new Error(`${response.status}: ${errText.slice(0, 200)}`);
   }
 
   const data = await response.json() as { text?: string };
   // 静音 WAV 转录返回空 text 是正常的（没有语音内容），不代表 API 有问题。
-  // 返回成功消息证明 API 连通。
-  return (data.text || '').trim() || '(silence accepted, API connected)';
+  // 对齐原版：返回 (text or "").strip()，空也算成功。
+  return (data.text || '').trim();
 }
 
 // 64×64 红色 JPEG 测试图（对齐原版 test_samples.py）
@@ -1008,7 +1154,8 @@ async function _testVision(baseUrl: string, apiKey: string, model: string): Prom
 
   if (!response.ok) {
     const errorText = await response.text();
-    throw new Error(`AI API error: ${response.status} - ${errorText.slice(0, 200)}`);
+    // 对齐原版 test_provider._UpstreamHTTPError：error_message = "{status}: {body[:200]}"
+    throw new Error(`${response.status}: ${errorText.slice(0, 200)}`);
   }
 
   const data = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
@@ -1038,6 +1185,11 @@ function checkRateLimit(userId: string): boolean {
   return true;
 }
 
+/** 测试用：清空速率限制窗口（对齐上游 fixture _RATE_WINDOWS.clear()） */
+export function resetRateLimitsForTest(): void {
+  _rateWindows.clear();
+}
+
 // ---------------------------------------------------------------------------
 // POST /ai/test-provider - 测试 AI provider 连通性
 // ---------------------------------------------------------------------------
@@ -1051,7 +1203,7 @@ aiRouter.post('/test-provider', zValidator('json', AiTestProviderSchema), async 
   const req = c.req.valid('json');
   const startTime = Date.now();
 
-  // 速率限制：单用户 60s 内最多 30 次（对齐原版 Python _check_rate_limit）
+  // 速率限制：单用户 60s 内最多 30 次（对齐原版 Python _check_rate_limit，429）
   if (!checkRateLimit(userId)) {
     return c.json({
       success: false,
@@ -1059,7 +1211,7 @@ aiRouter.post('/test-provider', zValidator('json', AiTestProviderSchema), async 
       error_message: '测试过于频繁，请 1 分钟后再试',
       latency_ms: Date.now() - startTime,
       preview: '',
-    });
+    }, 429);
   }
 
   let apiKey = req.api_key ?? '';
@@ -1072,14 +1224,14 @@ aiRouter.post('/test-provider', zValidator('json', AiTestProviderSchema), async 
   if (typeof req.provider === 'object' && req.provider !== null) {
     // provider 是对象，直接使用其中的配置
     const providerObj = req.provider as {
-      id: string;
+      id?: string;
       apiKey: string;
       baseUrl: string;
       textModel?: string;
       visionModel?: string;
       audioModel?: string;
     };
-    providerId = providerObj.id;
+    providerId = providerObj.id || 'unknown';
     apiKey = apiKey || providerObj.apiKey;
     baseUrl = baseUrl || providerObj.baseUrl;
     
@@ -1154,23 +1306,13 @@ aiRouter.post('/test-provider', zValidator('json', AiTestProviderSchema), async 
       const messages = [
         { role: 'user', content: 'Hi' }
       ];
-      content = await callAiChatJson(baseUrl, apiKey, model, messages, 10000, false, 16);
+      content = await callAiChatJson(baseUrl, apiKey, model, messages, 10000, false, 16, providerId);
     }
     
-    if (!content || content.trim().length === 0) {
-      return c.json({
-        success: false,
-        error_code: 'AI_TEST_EMPTY_RESPONSE',
-        error_message: 'AI provider returned empty response',
-        latency_ms: Date.now() - startTime,
-        preview: '',
-      });
-    }
-
     return c.json({
       success: true,
       latency_ms: Date.now() - startTime,
-      preview: content || 'Connection successful',
+      preview: content.slice(0, 200),
     });
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : 'Connection failed';
@@ -1207,103 +1349,5 @@ aiRouter.post('/test-provider', zValidator('json', AiTestProviderSchema), async 
 /**
  * 接收音频数据，调用兼容 OpenAI 的 Whisper API 进行转录
  */
-aiRouter.post('/speech-to-text', zValidator('json', AiSpeechToTextSchema), async (c) => {
-  const userId = c.get('userId');
-  const db = c.env.DB;
-  const req = c.req.valid('json');
-
-  if (!req.audio_data && !req.audio_url) {
-    return c.json({ error: 'audio_data or audio_url is required' }, 400);
-  }
-
-  const profile = await db
-    .prepare('SELECT ai_config_json FROM user_profiles WHERE user_id = ?')
-    .bind(userId)
-    .first<{ ai_config_json: string | null }>();
-
-  const aiConfig = parseAiConfig(profile?.ai_config_json ?? null);
-  const provider = findProvider(aiConfig, 'text');
-
-  if (!provider || !provider.apiKey) {
-    return c.json({
-      error: 'AI provider not configured. Please configure AI provider in settings.',
-    }, 400);
-  }
-
-  const whisperBaseUrl = provider.baseUrl.replace(/\/chat\/completions$/, '').replace(/\/$/, '');
-  let whisperUrl: string;
-  try {
-    whisperUrl = parseSafeExternalHttpsUrl(`${whisperBaseUrl}/audio/transcriptions`).toString();
-  } catch (err) {
-    return c.json({ error: (err as Error).message }, 400);
-  }
-
-  try {
-    let audioBlob: Blob;
-    let filename = 'audio.webm';
-
-    if (req.audio_data) {
-      const maxAudioBytes = 25 * 1024 * 1024;
-      if (req.audio_data.length > Math.ceil(maxAudioBytes * 4 / 3) + 16) {
-        return c.json({ error: 'Audio too large (max 25MB)' }, 413);
-      }
-      const binaryStr = atob(req.audio_data);
-      if (binaryStr.length > maxAudioBytes) return c.json({ error: 'Audio too large (max 25MB)' }, 413);
-      const bytes = new Uint8Array(binaryStr.length);
-      for (let i = 0; i < binaryStr.length; i++) {
-        bytes[i] = binaryStr.charCodeAt(i);
-      }
-      audioBlob = new Blob([bytes], { type: 'audio/webm' });
-    } else {
-      let audioUrl: string;
-      try {
-        audioUrl = parseSafeExternalHttpsUrl(req.audio_url!).toString();
-      } catch (err) {
-        return c.json({ error: (err as Error).message }, 400);
-      }
-      const audioResponse = await fetch(audioUrl, { redirect: 'manual', signal: AbortSignal.timeout(30000) });
-      if (!audioResponse.ok) {
-        return c.json({ error: `Failed to fetch audio: ${audioResponse.status}` }, 400);
-      }
-      const audioBytes = await readResponseBodyLimited(audioResponse, 25 * 1024 * 1024);
-      audioBlob = new Blob([audioBytes], { type: audioResponse.headers.get('content-type') || 'audio/webm' });
-      const urlParts = audioUrl.split('/');
-      filename = urlParts[urlParts.length - 1].split('?')[0] || 'audio.webm';
-    }
-
-    const formData = new FormData();
-    formData.append('file', audioBlob, filename);
-    formData.append('model', req.model || 'whisper-1');
-    if (req.language) {
-      formData.append('language', req.language);
-    }
-
-    const response = await fetch(whisperUrl, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${provider.apiKey}`,
-      },
-      body: formData,
-      signal: AbortSignal.timeout(60000),
-      redirect: 'manual',
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Whisper API error: ${response.status} - ${errorText.slice(0, 200)}`);
-    }
-
-    const data = await response.json() as { text?: string };
-
-    return c.json({
-      text: data.text ?? '',
-      provider: provider.id,
-      model: req.model || 'whisper-1',
-    });
-  } catch (err) {
-    const errorMsg = err instanceof Error ? err.message : 'Speech-to-text failed';
-    return c.json({ error: errorMsg }, 500);
-  }
-});
 
 export default aiRouter;

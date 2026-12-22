@@ -8,6 +8,10 @@ class MockD1Database {
     return {
       bind: (..._params: unknown[]) => ({
         first: async () => {
+          // PAT 对应的用户必须存在且启用（上游 _resolve_pat_sync 要求）
+          if (sql.includes('FROM users')) {
+            return { id: 'user-1', is_enabled: 1, email: 'u1@example.com' };
+          }
           if (sql.includes('FROM personal_access_tokens')) {
             return {
               id: 'pat-1',
@@ -124,7 +128,7 @@ describe('MCP SSE 兼容端点', () => {
     expect(body.result?.serverInfo?.name).toBe('beecount-mcp');
   });
 
-  it('POST /mcp/messages/ tools/list 返回 19 个工具', async () => {
+  it('POST /mcp/messages/ tools/list 返回 55 个工具（19 旧 + 36 #133 注册）', async () => {
     const app = createApp();
     const res = await app.request(
       '/mcp/messages/',
@@ -142,7 +146,7 @@ describe('MCP SSE 兼容端点', () => {
     );
     expect(res.status).toBe(200);
     const body = (await res.json()) as { jsonrpc: string; result?: { tools?: unknown[] } };
-    expect(body.result?.tools?.length).toBe(19);
+    expect(body.result?.tools?.length).toBe(55);
   });
 });
 

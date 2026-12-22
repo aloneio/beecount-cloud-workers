@@ -3,9 +3,9 @@ import { useT } from '@beecount/ui'
 
 import { CategoryIcon } from './CategoryIcon'
 import { TagChip } from './TagChip'
-import { currencySymbol, isForeignTx, transactionBaseConversion } from '../lib/currencies'
+import { currencySymbol } from '../lib/currencies'
 import { composeTransactionRowTitle, type NoteDisplayMode } from '../lib/transactionRowTitle'
-import { transferAmountDisplay } from '../lib/transactionTransferDisplay'
+import { formatTransactionTime } from '../lib/transactionTime'
 
 export type TransactionRowVariant = 'default' | 'compact'
 
@@ -53,9 +53,11 @@ type CommonProps = {
   showLedger?: boolean
   /** 备注显示方式:'note' = 备注优先(有备注显示备注);默认 'category' = 分类 + 备注括号。 */
   noteDisplayMode?: NoteDisplayMode
-  /** 账户详情场景的当前账户。transfer 金额按该账户方向显示实际转出/转入值。 */
-  accountContextId?: string | null
-  accountContextCurrency?: string | null
+  /** 「显示交易时间」偏好:开启 → meta 行时间显示 `YYYY-MM-DD HH:mm:ss`;关闭(默认,
+   *  与 App 偏好默认值一致)→ 只显示日期 `YYYY-MM-DD`。 */
+  showTransactionTime?: boolean
+  /** 账户详情中的转账金额按该账户显示正负方向；不传时显示交易金额。 */
+  currentAccountId?: string
 }
 
 /**
@@ -87,23 +89,25 @@ export function TransactionRow({
   onToggleSelect,
   showLedger = false,
   noteDisplayMode = 'category',
-  accountContextId,
-  accountContextCurrency
+  showTransactionTime = false,
+  currentAccountId
 }: CommonProps) {
   const t = useT()
   const attachments = Array.isArray(row.attachments) ? row.attachments : []
 
   const editableOnEdit = onEdit
-  const transferDisplay = transferAmountDisplay(row, {
-    id: accountContextId,
-    currency: accountContextCurrency,
-  })
-  const amountTone = transferDisplay?.tone ??
-    (row.tx_type === 'expense' ? 'negative' : row.tx_type === 'income' ? 'positive' : 'default')
-  const sign = transferDisplay ? '' : row.tx_type === 'expense' ? '-' : row.tx_type === 'income' ? '+' : ''
-  // 原币种与账本本位币不同即显示币种；保存的快照和只读参考折算分开显示。
-  const isForeignCurrency = isForeignTx(row)
-  const conversion = transactionBaseConversion(row)
+  const amountTone =
+    row.tx_type === 'expense' ? 'negative' : row.tx_type === 'income' ? 'positive' : 'default'
+  const transferOut = Boolean(currentAccountId && row.from_account_id === currentAccountId)
+  const transferIn = Boolean(currentAccountId && row.to_account_id === currentAccountId)
+  const sign = row.tx_type === 'expense' ? '-' : row.tx_type === 'income' ? '+'
+    : transferOut !== transferIn ? (transferOut ? '-' : '+') : ''
+  // 交易级多币种:折算快照存在且 ≠ 原币值 → 外币交易,金额旁标币种 + ≈ 折算行。
+  // 同币种交易 native === amount 恒成立,自然不显示;无需引入账本本位币 prop。
+  const isForeignCurrency =
+    !!row.currency_code &&
+    row.native_amount != null &&
+    row.native_amount !== row.amount
   const categoryText = row.category_name || (row.tx_type === 'transfer' ? t('enum.txType.transfer') : '-')
   const rowTitle = composeTransactionRowTitle({
     mode: noteDisplayMode,
@@ -266,19 +270,13 @@ export function TransactionRow({
                 ? 'text-expense'
                 : 'text-foreground'
           } ${isCompact ? 'text-sm' : 'text-base'}`}>
-            {transferDisplay ? (
-              transferDisplay.text
-            ) : (
-              <>
-                {sign}
-                {/* 外币显示其币种符号(JP¥/US$…,与本位币一眼区分);本位币维持纯数字 */}
-                {isForeignCurrency ? currencySymbol(row.currency_code as string) : ''}
-                {row.amount.toLocaleString('zh-CN', {
-                  minimumFractionDigits: 2,
-                  maximumFractionDigits: 2
-                })}
-              </>
-            )}
+            {sign}
+            {/* 外币显示其币种符号(JP¥/US$…,与本位币一眼区分);本位币维持纯数字 */}
+            {isForeignCurrency ? currencySymbol(row.currency_code as string) : ''}
+            {row.amount.toLocaleString('zh-CN', {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2
+            })}
           </span>
         </div>
 
@@ -286,7 +284,9 @@ export function TransactionRow({
         <div className={`mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 self-end ${
           isCompact ? 'text-[11px]' : 'text-xs'
         } text-muted-foreground`}>
-          <span className="font-mono tabular-nums">{formatDateTime(row.happened_at)}</span>
+          <span className="font-mono tabular-nums">
+            {formatTransactionTime(row.happened_at, showTransactionTime ? 'datetime' : 'date')}
+          </span>
           {accountText && accountText !== '-' ? (
             <span className="truncate">· {accountText}</span>
           ) : null}
@@ -329,14 +329,14 @@ export function TransactionRow({
           {showCreator ? (
             <CreatorEditorChip row={row} currentUserId={currentUserId} t={t} />
           ) : null}
-          {conversion ? (
+          {isForeignCurrency ? (
             <span
               className={`font-mono tabular-nums text-muted-foreground ${
                 isCompact ? 'text-[11px]' : 'text-xs'
               }`}
-              title={t(conversion.estimated ? 'transactions.estimatedConversionHelp' : 'transactions.convertedToBase')}
+              title={t('transactions.convertedToBase')}
             >
-              ≈{conversion.amount.toLocaleString('zh-CN', {
+              ≈{(row.native_amount as number).toLocaleString('zh-CN', {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2
               })}
@@ -471,15 +471,4 @@ function UserMiniAvatar({
       {letter}
     </span>
   )
-}
-
-function formatDateTime(value: string | null | undefined): string {
-  if (!value) return '-'
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return value
-  const mm = String(d.getMonth() + 1).padStart(2, '0')
-  const dd = String(d.getDate()).padStart(2, '0')
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mi = String(d.getMinutes()).padStart(2, '0')
-  return `${d.getFullYear()}-${mm}-${dd} ${hh}:${mi}`
 }

@@ -15,6 +15,7 @@ import { useSyncRefresh } from '../../context/SyncSocketContext'
 // SettingsHealthSection 现仅被 SettingsHealthPage 使用。
 // SettingsProfileAppearanceSection 现仅被 SettingsProfilePage 使用。
 import { useAuth } from '../../context/AuthContext'
+import { useShowTransactionTime } from '../../hooks/useShowTransactionTime'
 import { useLedgers } from '../../context/LedgersContext'
 import { useSharedLedgerResources } from '../../context/SharedLedgerResourcesContext'
 import { bundleToReadResources } from '../../lib/shared-ledger-mappers'
@@ -92,6 +93,7 @@ import {
   type TxForm
 } from '@beecount/web-features'
 
+import { useAttachmentPreview } from '../../context/AttachmentPreviewContext'
 import { useAttachmentCache } from '../../context/AttachmentCacheContext'
 import { BatchDeleteDialog } from '../../components/tx-batch/BatchDeleteDialog'
 import { SelectionToolbar } from '../../components/tx-batch/SelectionToolbar'
@@ -115,17 +117,6 @@ type PendingDelete =
   | { kind: 'ledger'; id: string; ledgerId: string }
   | null
 
-type AttachmentPreviewState = {
-  open: boolean
-  /** 整组可预览附件。单附件时数组长度为 1；多附件时允许 prev/next 切换。 */
-  attachments: AttachmentRef[]
-  /** 当前显示的附件下标。 */
-  currentIndex: number
-  /** 当前附件的 blob URL（解码完成才设）。 */
-  objectUrl: string
-  /** 当前附件的文件名，用于 Dialog 标题。 */
-  fileName: string
-}
 
 // TransactionsPage 是 /app/transactions 的独立 Page,不再接 legacy 桥 props。
 // token / activeLedgerId / onLogout 全走 Auth/Ledgers context,route.section
@@ -143,10 +134,12 @@ type TxFilter = {
   dateFrom: string
   /** 日期上限(含整天)。提交时换成 next-day 00:00 传给 server 的 date_to。 */
   dateTo: string
-  /** 分类 syncId 精确过滤。空 = 不限。 */
+  /** 分类 syncId 过滤。空 = 不限。 */
   categorySyncId: string
-  /** 分类显示名(用来在按钮上展示当前选中,UI 维度,不传给 server)。 */
+  /** 分类显示名(用来在按钮/标签上展示当前选中,UI 维度,不传给 server)。 */
   categoryName: string
+  /** 是否仅看直接归属该父分类的交易（未细分）；重选/清除分类时必须复位为 false。 */
+  directOnly: boolean
   /** 标签 syncId 精确过滤。空 = 不限。 */
   tagSyncId: string
   /** 标签显示名(同上,UI 维度)。 */
@@ -169,11 +162,20 @@ function defaultTxFilter(): TxFilter {
     dateTo: '',
     categorySyncId: '',
     categoryName: '',
+    directOnly: false,
     tagSyncId: '',
     tagName: '',
   }
 }
 
+
+function categoryFilterFromUrl(params: URLSearchParams) {
+  const categorySyncId = (params.get('category_sync_id') || '').trim()
+  if (!categorySyncId) return null
+  const categoryName = (params.get('category_name') || '').trim()
+  const directOnly = ['true', '1'].includes(params.get('direct_only') || '')
+  return { categorySyncId, categoryName, directOnly }
+}
 
 function txFilterStorageKey(userId: string, ledgerFilter: string): string {
   const normalizedUserId = (userId || 'anonymous').trim() || 'anonymous'
@@ -198,6 +200,7 @@ function parseStoredTxFilter(raw: string | null): TxFilter | null {
       dateTo: typeof parsed.dateTo === 'string' ? parsed.dateTo : '',
       categorySyncId: typeof parsed.categorySyncId === 'string' ? parsed.categorySyncId : '',
       categoryName: typeof parsed.categoryName === 'string' ? parsed.categoryName : '',
+      directOnly: Boolean(parsed.directOnly) && Boolean(parsed.categorySyncId),
       tagSyncId: typeof parsed.tagSyncId === 'string' ? parsed.tagSyncId : '',
       tagName: typeof parsed.tagName === 'string' ? parsed.tagName : '',
     }
@@ -289,6 +292,8 @@ export function TransactionsPage() {
     isAdminResolved,
     refreshProfile,
   } = useAuth()
+  // 「显示交易时间」偏好(#166):直接读 profile,切换后列表立即跟随。
+  const showTransactionTime = useShowTransactionTime()
   const {
     ledgers,
     activeLedgerId,
@@ -296,22 +301,12 @@ export function TransactionsPage() {
     refreshLedgers,
   } = useLedgers()
 
-  const previewRequestSeqRef = useRef(0)
   const txFilterRestoreInProgressRef = useRef(false)
   const txAttachmentPreviewUrlByFileIdRef = useRef<Record<string, string>>({})
 
   // 原来用 Notice 顶栏显示成功/失败,改成 toast 后不再需要这个 state。
   const [baseChangeId, setBaseChangeId] = useState(0)
 
-  // 列表数据走 PageDataCache(按账本分桶),切走再切回不闪烁。
-  // 分页 / filter state 不进 cache —— 它们跟当前页面会话强相关,stale
-  // 没有意义(用户期望 re-enter 时回到 page 1 看最新)。
-  const txBucket = activeLedgerId || '__none__'
-  const [transactions, setTransactions] = usePageCache<ReadTransaction[]>(
-    `transactions:${txBucket}:rows`,
-    []
-  )
-  const [txTotal, setTxTotal] = usePageCache<number>(`transactions:${txBucket}:total`, 0)
   const [txPage, setTxPage] = useState(1)
   const [txPageSize, setTxPageSize] = useState(TX_PAGE_SIZE_DEFAULT)
   // accounts / categories / tags 是全局字典,用于 form 下拉选项,跨页面共享一份。
@@ -369,6 +364,18 @@ export function TransactionsPage() {
     if (urlQ && urlQ !== listQuery) {
       setListQueryRaw(urlQ)
     }
+    const category = categoryFilterFromUrl(searchParams)
+    if (category) {
+      const applyCategory = (filter: TxFilter) =>
+        filter.categorySyncId === category.categorySyncId &&
+        filter.categoryName === category.categoryName &&
+        filter.directOnly === category.directOnly
+          ? filter
+          : { ...filter, ...category }
+      setTxFilterApplied(applyCategory)
+      setTxFilterDraft(applyCategory)
+      setTxPage(1)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams])
 
@@ -397,8 +404,39 @@ export function TransactionsPage() {
 
   const [txWriteLedgerId, setTxWriteLedgerId] = useState('')
 
-  const [txFilterApplied, setTxFilterApplied] = useState<TxFilter>(defaultTxFilter)
-  const [txFilterDraft, setTxFilterDraft] = useState<TxFilter>(defaultTxFilter)
+  const initialTxFilter = () => ({
+    ...defaultTxFilter(),
+    ...categoryFilterFromUrl(searchParams),
+  })
+  const [txFilterApplied, setTxFilterApplied] = useState<TxFilter>(initialTxFilter)
+  const [txFilterDraft, setTxFilterDraft] = useState<TxFilter>(initialTxFilter)
+  const txUserId = isAdminUser && listUserFilter !== '__all__' ? listUserFilter : undefined
+  const txReadScope = JSON.stringify([
+    sessionUserId,
+    activeLedgerId,
+    txUserId,
+    listQuery,
+    txFilterApplied.txType,
+    txFilterApplied.accountName,
+    txFilterApplied.categorySyncId,
+    txFilterApplied.directOnly,
+    txFilterApplied.tagSyncId,
+    txFilterApplied.amountMin,
+    txFilterApplied.amountMax,
+    txFilterApplied.dateFrom,
+    txFilterApplied.dateTo,
+    txPage,
+    txPageSize,
+  ])
+  const txRequest = useRef({ scope: txReadScope, sequence: 0 })
+  txRequest.current.scope = txReadScope
+  const [txResult, setTxResult] = usePageCache<{
+    scope: string
+    items: ReadTransaction[]
+    total: number
+  } | null>(`transactions:${activeLedgerId || '__none__'}:result`, null)
+  const transactions = txResult?.scope === txReadScope ? txResult.items : []
+  const txTotal = txResult?.scope === txReadScope ? txResult.total : 0
   const [txFilterOpen, setTxFilterOpen] = useState(false)
   // filter dialog 内嵌的 category / tag picker。这两个 dialog 跟 filter dialog
   // 同级渲染(filter dialog z-index 之外),避免嵌套 dialog 导致 portal 抖动。
@@ -423,13 +461,7 @@ export function TransactionsPage() {
   // 是因为本地 state 每次进页面都从 {} 起步,所有图标都要再跑一次 fetch。
   const { previewMap: categoryIconPreviewByFileId, ensureLoadedMany: ensureIconsLoaded } =
     useAttachmentCache()
-  const [attachmentPreview, setAttachmentPreview] = useState<AttachmentPreviewState>({
-    open: false,
-    attachments: [],
-    currentIndex: 0,
-    fileName: '',
-    objectUrl: ''
-  })
+  const onPreviewTxAttachment = useAttachmentPreview()
 
   // Web 不再支持新建账本 —— 账本是 user-global 跨端同步的核心实体,
   // 建账本走 mobile app 更自然(首次 welcome 页就会引导建),避免 web/mobile
@@ -517,17 +549,14 @@ export function TransactionsPage() {
     const source =
       txIsSharedEditor && sharedBundle ? sharedAsRead.accounts : txDictionaryAccounts
     return source.filter((row) => {
-      // transfer 允许投资/估值账户作为资金流端点（例如给 Charles Schwab 入金）。
-      // 普通收入/支出仍排除估值账户，避免把投资账户当日常钱包使用。
-      if (txForm.tx_type === 'transfer') return true
-      if (VALUATION_ACCOUNT_TYPES.has(row.account_type || '')) return false
       const currency = (row.currency || 'CNY').trim().toUpperCase()
-      return currency === txFormCurrency
+      if (currency !== txFormCurrency) return false
+      if (VALUATION_ACCOUNT_TYPES.has(row.account_type || '')) return false
+      return true
     })
   }, [
     txDictionaryAccounts,
     txFormCurrency,
-    txForm.tx_type,
     VALUATION_ACCOUNT_TYPES,
     txIsSharedEditor,
     sharedBundle,
@@ -628,7 +657,9 @@ export function TransactionsPage() {
       // 交易是账本内的,按 ledger 过滤;账户/分类/标签都是 **用户全局**
       // (Flutter schema:Categories/Accounts/Tags 表都没 ledger_id 字段,一套
       // 跨所有账本共享)—— 拉字典不要按 ledger 过滤,避免多账本下漏数据。
-      const txUserId = isAdminUser && listUserFilter !== '__all__' ? listUserFilter : undefined
+      // An earlier navigation or refresh callback can resume after the active filters change.
+      if (txRequest.current.scope !== txReadScope) return
+      const sequence = ++txRequest.current.sequence
       // 把 filter draft / 应用值里 stringy 的字段转成 server 期望的形式:
       //   - amountMin/Max: '' → undefined,'12.5' → 12.5
       //   - dateFrom: 'YYYY-MM-DD' → ISO datetime 当天 00:00 (UTC)
@@ -655,6 +686,7 @@ export function TransactionsPage() {
           txType: txFilterApplied.txType || undefined,
           accountName: txFilterApplied.accountName || undefined,
           categorySyncId: txFilterApplied.categorySyncId || undefined,
+          directOnly: txFilterApplied.directOnly || undefined,
           tagSyncId: txFilterApplied.tagSyncId || undefined,
           amountMin: Number.isFinite(minNum) && txFilterApplied.amountMin ? minNum : undefined,
           amountMax: Number.isFinite(maxNum) && txFilterApplied.amountMax ? maxNum : undefined,
@@ -667,8 +699,8 @@ export function TransactionsPage() {
         fetchWorkspaceCategories(token, { userId: txUserId, limit: 500 }),
         fetchWorkspaceTags(token, { userId: txUserId, limit: 500 })
       ])
-      setTransactions(txPageResult.items)
-      setTxTotal(txPageResult.total)
+      if (txRequest.current.scope !== txReadScope || txRequest.current.sequence !== sequence) return
+      setTxResult({ scope: txReadScope, items: txPageResult.items, total: txPageResult.total })
       if (txPageResult.total > 0 && txPage > 1 && txPageResult.items.length === 0) {
         const lastPage = Math.max(1, Math.ceil(txPageResult.total / txPageSize))
         if (lastPage !== txPage) {
@@ -829,13 +861,18 @@ export function TransactionsPage() {
     txFilterRestoreInProgressRef.current = true
     const stored = parseStoredTxFilter(window.localStorage.getItem(txFilterPersistKey))
     const nextFilter = stored ?? defaultTxFilter()
-    // URL `?q=xxx` 优先 —— 从 CmdK / Overview TopCategory 跳过来时 URL 带的
-    // 搜索词必须落到输入框,不能被 localStorage 里的旧值盖掉。
+    // URL `?q=xxx` / `?category_sync_id=...&direct_only=true` 优先 —— 从 CmdK /
+    // Overview / CategoryDetail 跳过来时 URL 参数必须生效,不能被 localStorage 盖掉。
     const urlQ = searchParams.get('q')
     const effectiveQ = urlQ && urlQ.trim().length > 0 ? urlQ : nextFilter.q
+    const mergedFilter: TxFilter = {
+      ...nextFilter,
+      ...categoryFilterFromUrl(searchParams),
+      q: effectiveQ,
+    }
     setListQuery(effectiveQ)
-    setTxFilterApplied({ ...nextFilter, q: effectiveQ })
-    setTxFilterDraft({ ...nextFilter, q: effectiveQ })
+    setTxFilterApplied(mergedFilter)
+    setTxFilterDraft(mergedFilter)
     setTxPage(1)
     queueMicrotask(() => {
       txFilterRestoreInProgressRef.current = false
@@ -1139,13 +1176,32 @@ export function TransactionsPage() {
     setTxFilterOpen(true)
   }
 
+  const clearCategoryUrlParams = useCallback(() => {
+    if (
+      !searchParams.has('category_sync_id') &&
+      !searchParams.has('category_name') &&
+      !searchParams.has('direct_only')
+    ) {
+      return
+    }
+    const next = new URLSearchParams(searchParams)
+    next.delete('category_sync_id')
+    next.delete('category_name')
+    next.delete('direct_only')
+    setSearchParams(next, { replace: true })
+  }, [searchParams, setSearchParams])
+
   const onApplyTxFilter = () => {
-    const next = { ...txFilterDraft }
+    const next: TxFilter = {
+      ...txFilterDraft,
+      directOnly: Boolean(txFilterDraft.categorySyncId) && Boolean(txFilterDraft.directOnly),
+    }
     // 整体替换 applied(不再 spread prev),保证 draft 里清掉的字段也真的清掉。
     setTxFilterApplied(next)
     setListQuery(next.q)
     setTxPage(1)
     setTxFilterOpen(false)
+    clearCategoryUrlParams()
   }
 
   const onResetTxFilter = () => {
@@ -1155,6 +1211,7 @@ export function TransactionsPage() {
     setListQuery('')
     setTxPage(1)
     setTxFilterOpen(false)
+    clearCategoryUrlParams()
   }
 
   const resolveTxAttachmentPreviewUrl = useCallback(
@@ -1187,101 +1244,6 @@ export function TransactionsPage() {
     },
     [token]
   )
-
-  /** 加载指定 index 的附件 blob，复用 txAttachmentPreviewUrlByFileIdRef 缓存，
-   *  返回 (fileName, objectUrl) 或 null（下载失败 / 非图片格式）。 */
-  const loadAttachmentBlob = async (
-    attachment: AttachmentRef
-  ): Promise<{ fileName: string; objectUrl: string } | null> => {
-    const fileId = attachment.cloudFileId?.trim()
-    if (!fileId) return null
-    const cached = txAttachmentPreviewUrlByFileIdRef.current[fileId]
-    if (cached) {
-      return {
-        fileName:
-          attachment.originalName ||
-          attachment.fileName ||
-          `attachment-${fileId}`,
-        objectUrl: cached
-      }
-    }
-    const response = await downloadAttachment(token, fileId)
-    const fileName =
-      response.fileName ||
-      attachment.originalName ||
-      attachment.fileName ||
-      `attachment-${fileId}`
-    if (!isPreviewableImage(response.mimeType, fileName)) {
-      return null
-    }
-    const blobUrl = URL.createObjectURL(response.blob)
-    txAttachmentPreviewUrlByFileIdRef.current[fileId] = blobUrl
-    return { fileName, objectUrl: blobUrl }
-  }
-
-  /** 切换当前预览索引：异步下载目标附件 blob，更新 state。 */
-  const switchPreviewIndex = async (nextIndex: number) => {
-    const requestSeq = ++previewRequestSeqRef.current
-    const list = attachmentPreview.attachments
-    if (list.length === 0) return
-    const clamped = ((nextIndex % list.length) + list.length) % list.length
-    const target = list[clamped]
-    try {
-      const loaded = await loadAttachmentBlob(target)
-      if (requestSeq !== previewRequestSeqRef.current) return
-      if (!loaded) {
-        setErrorNotice(t('transactions.attachment.notPreviewable'))
-        return
-      }
-      setAttachmentPreview((prev) => ({
-        ...prev,
-        currentIndex: clamped,
-        fileName: loaded.fileName,
-        objectUrl: loaded.objectUrl
-      }))
-    } catch (err) {
-      if (requestSeq !== previewRequestSeqRef.current) return
-      setErrorNotice(renderError(err))
-    }
-  }
-
-  const onPreviewTxAttachment = async (
-    attachments: AttachmentRef[],
-    startIndex: number
-  ) => {
-    const requestSeq = ++previewRequestSeqRef.current
-    // 只预览有 cloudFileId 的附件（没上传的没法查 blob），index 对齐后的新数组。
-    const ready = attachments.filter(
-      (a) => typeof a.cloudFileId === 'string' && a.cloudFileId.trim().length > 0
-    )
-    if (ready.length === 0) {
-      setErrorNotice(t('transactions.attachment.metadataOnly'))
-      return
-    }
-    const safeIndex = Math.min(
-      Math.max(0, startIndex),
-      ready.length - 1
-    )
-    const target = ready[safeIndex]
-    try {
-      const loaded = await loadAttachmentBlob(target)
-      if (requestSeq !== previewRequestSeqRef.current) return
-      if (!loaded) {
-        setErrorNotice(t('transactions.attachment.notPreviewable'))
-        return
-      }
-      setAttachmentPreview({
-        open: true,
-        attachments: ready,
-        currentIndex: safeIndex,
-        fileName: loaded.fileName,
-        objectUrl: loaded.objectUrl
-      })
-    } catch (err) {
-      if (requestSeq !== previewRequestSeqRef.current) return
-      setErrorNotice(renderError(err))
-    }
-  }
 
   // ensureCategoryIconPreview 已合并到全局 AttachmentCache.ensureLoadedMany 里,
   // 不再每个页面手动维护 inflight 去重。下面这个 noop 只是为了向下兼容
@@ -1367,24 +1329,6 @@ export function TransactionsPage() {
       const toAccountName = txForm.to_account_name.trim()
       const categoryName = txForm.category_name.trim()
       const categoryKind = txForm.category_kind
-      const fromCurrency = (txWriteAccounts.find((row) => row.name.trim() === fromAccountName)?.currency || '').toUpperCase()
-      const toCurrency = (txWriteAccounts.find((row) => row.name.trim() === toAccountName)?.currency || '').toUpperCase()
-      const isDifferentCurrencyTransfer = isTransfer && txForm.transfer_currency_mode === 'different'
-      if (isTransfer && fromCurrency && toCurrency) {
-        if (!isDifferentCurrencyTransfer && fromCurrency !== toCurrency) {
-          setErrorNotice(t('transactions.error.transferSameCurrencyRequired'))
-          return false
-        }
-        if (isDifferentCurrencyTransfer && fromCurrency === toCurrency) {
-          setErrorNotice(t('transactions.error.transferDifferentCurrencyRequired'))
-          return false
-        }
-      }
-      const transferToAmount = isDifferentCurrencyTransfer ? Number(txForm.transfer_to_amount.trim()) : null
-      if (isDifferentCurrencyTransfer && (!Number.isFinite(transferToAmount) || (transferToAmount ?? 0) <= 0)) {
-        setErrorNotice(t('transactions.error.transferToAmountInvalid'))
-        return false
-      }
       const txTagIds = txForm.tags
         .map((value) => tagByName.get(value.trim().toLowerCase()))
         .filter((value): value is string => Boolean(value))
@@ -1414,12 +1358,15 @@ export function TransactionsPage() {
       const payload = {
         tx_type: txForm.tx_type,
         amount: Number(txForm.amount || 0),
-        transfer_to_amount: isTransfer ? transferToAmount : null,
         happened_at: txForm.happened_at || new Date().toISOString(),
         note: txForm.note || null,
-        category_name: categoryName || null,
-        category_kind: categoryKind || null,
-        category_id: categoryName ? categoryByKey.get(`${categoryKind}:${categoryName.toLowerCase()}`) || null : null,
+        category_name: isTransfer ? null : categoryName || null,
+        category_kind: isTransfer ? null : categoryKind || null,
+        category_id: isTransfer
+          ? null
+          : (txForm.category_id || '').trim() ||
+            categoryByKey.get(`${categoryKind}:${categoryName.toLowerCase()}`) ||
+            null,
         account_name: isTransfer ? null : accountName || null,
         account_id: isTransfer ? null : accountByName.get(accountName.toLowerCase()) || null,
         from_account_name: isTransfer ? fromAccountName || null : null,
@@ -1820,6 +1767,7 @@ export function TransactionsPage() {
                             q: listQuery || filter.q || undefined,
                             accountName: filter.accountName || undefined,
                             categorySyncId: filter.categorySyncId || undefined,
+                            directOnly: filter.directOnly || undefined,
                             tagSyncId: filter.tagSyncId || undefined,
                             amountMin: filter.amountMin
                               ? Number(filter.amountMin)
@@ -1865,6 +1813,44 @@ export function TransactionsPage() {
                 ) : null}
                 </div>
               </div>
+              {txFilterApplied.categorySyncId ? (
+                <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-primary/30 bg-primary/10 px-2.5 py-1 text-primary">
+                    <span>
+                      {(txFilterApplied.categoryName ||
+                        txWriteCategories.find((c) => c.id === txFilterApplied.categorySyncId)?.name ||
+                        categories.find((c) => c.id === txFilterApplied.categorySyncId)?.name ||
+                        txFilterApplied.categorySyncId) +
+                        (txFilterApplied.directOnly
+                          ? ` · ${t('analytics.category.unspecified')}`
+                          : '')}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={t('common.remove')}
+                      className="ml-0.5 rounded-full px-1 hover:bg-primary/20"
+                      onClick={() => {
+                        setTxFilterApplied((prev) => ({
+                          ...prev,
+                          categorySyncId: '',
+                          categoryName: '',
+                          directOnly: false,
+                        }))
+                        setTxFilterDraft((prev) => ({
+                          ...prev,
+                          categorySyncId: '',
+                          categoryName: '',
+                          directOnly: false,
+                        }))
+                        setTxPage(1)
+                        clearCategoryUrlParams()
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                </div>
+              ) : null}
               {selectionMode ? (
                 <SelectionToolbar
                   selectedCount={selectedTxIds.size}
@@ -1881,6 +1867,7 @@ export function TransactionsPage() {
                 baseCurrency={txWriteLedgerCurrency}
                 currencyRates={txCurrencyRates}
                 noteDisplayMode={profileMe?.appearance?.note_display_mode ?? 'category'}
+                showTransactionTime={showTransactionTime}
                 selectionMode={selectionMode}
                 selectedIds={selectedTxIds}
                 onToggleSelect={handleToggleSelect}
@@ -1936,12 +1923,11 @@ export function TransactionsPage() {
                     editingOwnerUserId: tx.created_by_user_id || '',
                     tx_type: tx.tx_type,
                     amount: String(tx.amount),
-                    transfer_currency_mode: tx.transfer_to_amount != null ? 'different' : 'same',
-                    transfer_to_amount: tx.transfer_to_amount != null ? String(tx.transfer_to_amount) : '',
                     happened_at: tx.happened_at,
                     note: tx.note || '',
+                    category_id: tx.category_id || '',
                     category_name: tx.category_name || '',
-                    category_kind: (tx.category_kind as TxForm['category_kind']) || tx.tx_type,
+                    category_kind: (tx.category_kind as TxForm['category_kind']) || 'expense',
                     account_name: tx.account_name || '',
                     from_account_name: tx.from_account_name || '',
                     to_account_name: tx.to_account_name || '',
@@ -2144,7 +2130,11 @@ export function TransactionsPage() {
                   <span className={`flex-1 truncate ${
                     txFilterDraft.categoryName ? '' : 'text-muted-foreground'
                   }`}>
-                    {txFilterDraft.categoryName || t('shell.filter.all')}
+                    {txFilterDraft.categoryName
+                      ? txFilterDraft.directOnly
+                        ? `${txFilterDraft.categoryName} · ${t('analytics.category.unspecified')}`
+                        : txFilterDraft.categoryName
+                      : t('shell.filter.all')}
                   </span>
                   <span className="text-xs text-muted-foreground opacity-60">▾</span>
                 </button>
@@ -2157,6 +2147,7 @@ export function TransactionsPage() {
                         ...prev,
                         categorySyncId: '',
                         categoryName: '',
+                        directOnly: false,
                       }))
                     }
                   >
@@ -2226,6 +2217,7 @@ export function TransactionsPage() {
             ...prev,
             categorySyncId: cat.id,
             categoryName: cat.name,
+            directOnly: false,
           }))
         }
       />
@@ -2258,74 +2250,6 @@ export function TransactionsPage() {
           setTxFilterDraft((prev) => ({ ...prev, tagSyncId: '', tagName: '' }))
         }
       />
-
-      <Dialog
-        open={attachmentPreview.open}
-        onOpenChange={(open) => {
-          if (!open) {
-            // 关闭时不在这里 revokeObjectURL —— blob URL 存在
-            // txAttachmentPreviewUrlByFileIdRef 里，组件 unmount 时统一清理；
-            // 否则下次预览同一附件会拿到 revoked 的 URL 加载失败。
-            setAttachmentPreview({
-              open: false,
-              attachments: [],
-              currentIndex: 0,
-              fileName: '',
-              objectUrl: ''
-            })
-            return
-          }
-          setAttachmentPreview((prev) => ({ ...prev, open }))
-        }}
-      >
-        <DialogContent className="max-h-[88vh] max-w-4xl">
-          <DialogHeader>
-            <DialogTitle>
-              {attachmentPreview.fileName || t('transactions.attachment.preview')}
-              {attachmentPreview.attachments.length > 1 ? (
-                <span className="ml-2 text-xs font-normal text-muted-foreground">
-                  {attachmentPreview.currentIndex + 1} / {attachmentPreview.attachments.length}
-                </span>
-              ) : null}
-            </DialogTitle>
-          </DialogHeader>
-          <div className="relative overflow-hidden rounded-md border border-border/70 bg-muted/30 p-2">
-            {attachmentPreview.objectUrl ? (
-              <img
-                alt={attachmentPreview.fileName || 'attachment-preview'}
-                className="max-h-[70vh] w-full rounded-md object-contain"
-                src={attachmentPreview.objectUrl}
-              />
-            ) : (
-              <div className="py-12 text-center text-sm text-muted-foreground">{t('table.empty')}</div>
-            )}
-            {attachmentPreview.attachments.length > 1 ? (
-              <>
-                <button
-                  type="button"
-                  aria-label={t('transactions.attachment.prev')}
-                  className="absolute left-2 top-1/2 h-9 w-9 -translate-y-1/2 rounded-full border border-border bg-background/90 text-lg shadow hover:bg-background"
-                  onClick={() =>
-                    void switchPreviewIndex(attachmentPreview.currentIndex - 1)
-                  }
-                >
-                  ‹
-                </button>
-                <button
-                  type="button"
-                  aria-label={t('transactions.attachment.next')}
-                  className="absolute right-2 top-1/2 h-9 w-9 -translate-y-1/2 rounded-full border border-border bg-background/90 text-lg shadow hover:bg-background"
-                  onClick={() =>
-                    void switchPreviewIndex(attachmentPreview.currentIndex + 1)
-                  }
-                >
-                  ›
-                </button>
-              </>
-            ) : null}
-          </div>
-        </DialogContent>
-      </Dialog>
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}

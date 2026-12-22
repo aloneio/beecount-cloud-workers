@@ -35,6 +35,7 @@ function nowUtc(): string {
 }
 
 import * as OTPAuth from 'otpauth';
+import { httpError, validationError } from '../lib/http-error';
 
 async function deriveKey(secret: string): Promise<CryptoKey> {
   const encoder = new TextEncoder();
@@ -170,6 +171,14 @@ const TwoFARegenerateSchema = z.object({
   code: z.string().min(6).max(8),
 });
 
+/** 导出 2FA 写请求 schema 供契约差分测试内省（与上游 pydantic 模型比对必填性/类型）。 */
+export const twoFactorRequestSchemas = {
+  confirm: TwoFAConfirmSchema,
+  verify: TwoFAVerifySchema,
+  disable: TwoFADisableSchema,
+  regenerate: TwoFARegenerateSchema,
+};
+
 // ===========================
 // 路由定义
 // ===========================
@@ -194,13 +203,13 @@ twoFactorRouter.use('*', async (c, next) => {
 
   const authHeader = c.req.header('Authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return c.json({ error: 'Unauthorized' }, 401);
+    return httpError(c, 401, 'Not authenticated');
   }
   const token = authHeader.slice(7);
   const jwtSecret = c.env.JWT_SECRET;
   const validationResult = await validateAccessToken(token, jwtSecret);
   if (!validationResult || !('userId' in validationResult)) {
-    return c.json({ error: 'Unauthorized' }, 401);
+    return httpError(c, 401, 'Invalid token');
   }
   c.set('userId', validationResult.userId);
   return next();
@@ -214,7 +223,7 @@ twoFactorRouter.get('/status', async (c) => {
 
   if (!userId) {
     serverLogger.info('src.routers.auth', '[2FA] No userId found in context');
-    return c.json({ error: 'Unauthorized' }, 401);
+    return httpError(c, 401, 'Invalid token');
   }
 
   const user = await db
@@ -225,7 +234,7 @@ twoFactorRouter.get('/status', async (c) => {
   serverLogger.info('src.routers.auth', '[2FA] User query result:', user);
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   return c.json({
@@ -245,11 +254,11 @@ twoFactorRouter.post('/setup', async (c) => {
     .first<{ totp_enabled: number; email: string }>();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   if (user.totp_enabled) {
-    return c.json({ error: '2FA already enabled. Disable first to re-setup.' }, 409);
+    return httpError(c, 409, '2FA already enabled. Disable first to re-setup.');
   }
 
   const secret = generateTotpSecret();
@@ -283,22 +292,22 @@ twoFactorRouter.post('/confirm', zValidator('json', TwoFAConfirmSchema), async (
     .first<{ totp_enabled: number; totp_secret_encrypted: string | null }>();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   if (user.totp_enabled) {
-    return c.json({ error: '2FA already enabled.' }, 409);
+    return httpError(c, 409, '2FA already enabled.');
   }
 
   if (!user.totp_secret_encrypted) {
-    return c.json({ error: 'No pending 2FA setup. Call /2fa/setup first.' }, 400);
+    return httpError(c, 400, 'No pending 2FA setup. Call /2fa/setup first.');
   }
 
   const decryptedSecret = await getDecryptedTotpSecret(user.totp_secret_encrypted, jwtSecret);
   const isValid = await verifyTotpCode(decryptedSecret, code);
   serverLogger.info('src.routers.auth', '[2FA] confirm: isValid=', isValid, 'server_ts=', Math.floor(Date.now() / 1000));
   if (!isValid) {
-    return c.json({ error: 'Invalid TOTP code.' }, 400);
+    return httpError(c, 400, 'Invalid TOTP code.');
   }
 
   const recoveryCodes = generateRecoveryCodes();
@@ -323,7 +332,7 @@ twoFactorRouter.post('/verify', zValidator('json', TwoFAVerifySchema), async (c)
   const clientIp = c.req.header('CF-Connecting-IP') || 'unknown';
   serverLogger.info('app', `[2FA-VERIFY] called from ${clientIp}`);
   if (await isRateLimitedDistributed(c.env.BEECOUNT_DO, '2fa-verify', clientIp, 60, 5)) {
-    return c.json({ error: 'Too many requests. Try again later.' }, 429);
+    return httpError(c, 429, 'Too many 2FA verification attempts, please re-login.');
   }
   const db = c.env.DB;
   const jwtSecret = c.env.JWT_SECRET;
@@ -336,15 +345,27 @@ twoFactorRouter.post('/verify', zValidator('json', TwoFAVerifySchema), async (c)
   const serverNow = nowUtc();
 
   if (!challenge_token) {
-    return c.json({ error: 'Missing challenge token.' }, 400);
+    // 对齐原版 schemas: challenge_token 必填 body 字段 → 422 验证 envelope
+    return validationError(c, [{
+      type: 'missing',
+      loc: ['body', 'challenge_token'],
+      msg: 'Field required',
+      input: null,
+    }]);
   }
 
   // Verify signature, expiration, and totp_challenge type; access/refresh tokens are not accepted.
   const challengeResult = await validateSignedToken(challenge_token, jwtSecret, 'totp_challenge');
   if (!challengeResult || 'expired' in challengeResult) {
-    return c.json({ error: 'Invalid or expired challenge token.' }, 401);
+    return httpError(c, 401, 'Invalid or expired challenge token.');
   }
   const userId = challengeResult.userId;
+  // 对齐原版：继续 challenge token 里的 client_type claim
+  let challengeClientType: string | undefined;
+  try {
+    const payload = JSON.parse(Buffer.from(challenge_token.split('.')[1], 'base64url').toString()) as Record<string, unknown>;
+    if (typeof payload.client_type === 'string') challengeClientType = payload.client_type;
+  } catch { /* 旧 challenge 无 client_type 时保持不带 */ }
 
   const user = await db
     .prepare('SELECT id, is_enabled, totp_enabled, totp_secret_encrypted, email FROM users WHERE id = ?')
@@ -352,15 +373,15 @@ twoFactorRouter.post('/verify', zValidator('json', TwoFAVerifySchema), async (c)
     .first<{ id: string; is_enabled: number; totp_enabled: number; totp_secret_encrypted: string | null; email: string }>();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 401);
+    return httpError(c, 401, 'User not found');
   }
 
   if (!user.is_enabled) {
-    return c.json({ error: 'User disabled' }, 403);
+    return httpError(c, 403, 'User disabled');
   }
 
   if (!user.totp_enabled || !user.totp_secret_encrypted) {
-    return c.json({ error: '2FA not enabled for this account.' }, 400);
+    return httpError(c, 400, '2FA not enabled for this account.');
   }
 
   let isValid = false;
@@ -395,12 +416,12 @@ twoFactorRouter.post('/verify', zValidator('json', TwoFAVerifySchema), async (c)
   }
 
   if (!isValid) {
-    return c.json({ error: 'Invalid 2FA code.' }, 401);
+    return httpError(c, 401, 'Invalid 2FA code.');
   }
 
   // 生成真正的签名 JWT access token
   const tokenScopes = ['app_write'];
-  const accessToken = await createAccessToken(user.id, jwtSecret, tokenScopes);
+  const accessToken = await createAccessToken(user.id, jwtSecret, tokenScopes, 3600, 'access', challengeClientType);
 
   // 使用与 login 相同的 upsertDevice 逻辑，避免重复创建设备记录
   const resolvedDeviceId = await upsertDevice(
@@ -410,7 +431,7 @@ twoFactorRouter.post('/verify', zValidator('json', TwoFAVerifySchema), async (c)
 
   // 创建 refresh token + 清理旧 token 同事务原子写入（对齐原版单 commit）
   const refreshExpiresIn = 30 * 24 * 60 * 60;
-  const refreshTokenValue = await createAccessToken(user.id, jwtSecret, tokenScopes, refreshExpiresIn, 'refresh');
+  const refreshTokenValue = await createAccessToken(user.id, jwtSecret, tokenScopes, refreshExpiresIn, 'refresh', challengeClientType);
   const refreshTokenHash = Array.from(new Uint8Array(await sha256(new TextEncoder().encode(refreshTokenValue)))).map(b => b.toString(16).padStart(2, '0')).join('');
   const refreshExpiresAt = new Date(Date.now() + refreshExpiresIn * 1000);
   const refreshTokenId = randomUUID();
@@ -456,26 +477,26 @@ twoFactorRouter.post('/disable', zValidator('json', TwoFADisableSchema), async (
     .first<{ password_hash: string; totp_enabled: number; totp_secret_encrypted: string | null }>();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 401, 'User not found');
   }
 
   if (!user.totp_enabled) {
-    return c.json({ error: '2FA not enabled.' }, 400);
+    return httpError(c, 400, '2FA not enabled.');
   }
 
   const passwordValid = await verifyPassword(user.password_hash, password);
   if (!passwordValid) {
-    return c.json({ error: 'Invalid password.' }, 401);
+    return httpError(c, 401, 'Invalid password.');
   }
 
   if (!user.totp_secret_encrypted) {
-    return c.json({ error: 'Invalid TOTP code.' }, 400);
+    return httpError(c, 400, 'Invalid TOTP code.');
   }
 
   const decryptedSecret = await getDecryptedTotpSecret(user.totp_secret_encrypted, jwtSecret);
   const isValid = await verifyTotpCode(decryptedSecret, code);
   if (!isValid) {
-    return c.json({ error: 'Invalid TOTP code.' }, 400);
+    return httpError(c, 400, 'Invalid TOTP code.');
   }
 
   await db.batch([
@@ -500,17 +521,17 @@ twoFactorRouter.post('/recovery-codes/regenerate', zValidator('json', TwoFARegen
     .first<{ totp_enabled: number; totp_secret_encrypted: string | null }>();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 401, 'User not found');
   }
 
   if (!user.totp_enabled || !user.totp_secret_encrypted) {
-    return c.json({ error: '2FA not enabled.' }, 400);
+    return httpError(c, 400, '2FA not enabled.');
   }
 
   const decryptedSecret = await getDecryptedTotpSecret(user.totp_secret_encrypted, jwtSecret);
   const isValid = await verifyTotpCode(decryptedSecret, code);
   if (!isValid) {
-    return c.json({ error: 'Invalid TOTP code.' }, 400);
+    return httpError(c, 400, 'Invalid TOTP code.');
   }
 
   const newCodes = generateRecoveryCodes();

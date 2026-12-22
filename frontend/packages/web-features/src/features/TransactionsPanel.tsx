@@ -36,6 +36,12 @@ import { TagPickerDialog } from '../components/TagPickerDialog'
 import { TransactionList } from '../components/TransactionList'
 import { useSingleFlight } from '../lib/singleFlight'
 import { tagTextColorOn } from '../lib/tagColorPalette'
+import {
+  TRANSACTION_TIME_MIN_LOCAL,
+  datetimeLocalToIso,
+  isAfterDatetimeLocal,
+  isoToDatetimeLocal,
+} from '../lib/transactionTime'
 import type { TxForm } from '../forms'
 
 type TransactionsPanelProps = {
@@ -96,6 +102,9 @@ type TransactionsPanelProps = {
   currentUserId?: string | null
   /** 备注显示方式,透传到 TransactionList。默认 'category'。 */
   noteDisplayMode?: 'category' | 'note'
+  /** 「显示交易时间」偏好:开启 → 列表行显示 `YYYY-MM-DD HH:mm:ss`;关闭(默认)→
+   *  只显示日期 `YYYY-MM-DD`。透传到 TransactionList,详情弹窗不受影响。 */
+  showTransactionTime?: boolean
 }
 
 type AttachmentCarouselCellProps = {
@@ -275,11 +284,17 @@ export function TransactionsPanel({
   onToggleSelect,
   showCreator = false,
   currentUserId,
-  noteDisplayMode = 'category'
+  noteDisplayMode = 'category',
+  showTransactionTime = false
 }: TransactionsPanelProps) {
   const t = useT()
   const open = dialogOpen
   const setOpen = (next: boolean) => { if (!saving) onDialogOpenChange(next) }
+  // #166:时间控件选不到未来时间 —— 上限定格在弹窗打开时刻。
+  const openedAtLocal = useOpenedAtLocal(open)
+  // 进入时间控件时的表单值。键入是逐位进行的(例如在年份段键入 2027,中途会出现
+  // 0002 / 0020 这些进行中的值),一旦最终越界被丢弃,要回到的是这个值而不是中途值。
+  const timeEditBaseRef = useRef<string | null>(null)
   const [selectingImages, setSelectingImages] = useState(false)
   const attachmentEditor = useRef<TransactionAttachmentEditorHandle>(null)
   const [categoryPickerOpen, setCategoryPickerOpen] = useState(false)
@@ -328,9 +343,16 @@ export function TransactionsPanel({
     if (row.color && !tagColorByName.has(key)) tagColorByName.set(key, row.color)
   }
 
-  // 当前选中的分类 row(按 name + kind 反查),给 CategoryPicker 高亮 + 触发
-  // 按钮显示图标。和 TransactionList 行内渲染保持同源。
+  // 当前选中的分类 row(优先按 category_id 稳定命中，无 id 时按 name + kind 兜底),
+  // 给 CategoryPicker 高亮 + 触发按钮显示图标。和 TransactionList 行内渲染保持同源。
   const selectedCategoryRow = useMemo<WorkspaceCategory | null>(() => {
+    const cid = (form.category_id || '').trim()
+    if (cid) {
+      const byId = (categories as WorkspaceCategory[]).find(
+        (row) => row.id === cid && row.kind === form.tx_type,
+      )
+      if (byId) return byId
+    }
     const name = (form.category_name || '').trim().toLowerCase()
     if (!name) return null
     return (
@@ -340,38 +362,16 @@ export function TransactionsPanel({
           (row.name || '').trim().toLowerCase() === name,
       ) ?? null
     )
-  }, [categories, form.category_name, form.tx_type])
+  }, [categories, form.category_id, form.category_name, form.tx_type])
 
   const isTransfer = form.tx_type === 'transfer'
-  const isDifferentCurrencyTransfer = isTransfer && form.transfer_currency_mode === 'different'
-  const fromAccount = isTransfer ? accounts.find((row) => row.name.trim() === form.from_account_name.trim()) : undefined
-  const toAccount = isTransfer ? accounts.find((row) => row.name.trim() === form.to_account_name.trim()) : undefined
-  const fromCurrency = (fromAccount?.currency || '').trim().toUpperCase()
-  const toCurrency = (toAccount?.currency || '').trim().toUpperCase()
-  const transferToAmountNumber = Number(form.transfer_to_amount.trim())
-  const transferToAmountValid = !isDifferentCurrencyTransfer || (Number.isFinite(transferToAmountNumber) && transferToAmountNumber > 0)
-  const transferOutAmountNumber = Number(form.amount)
-  const impliedRate = isDifferentCurrencyTransfer && fromCurrency && toCurrency && Number.isFinite(transferOutAmountNumber) && transferOutAmountNumber > 0 && transferToAmountValid
-    ? transferToAmountNumber / transferOutAmountNumber
-    : null
-  const transferToAccountOptions = accountOptionsWithPinned(form.to_account_name)
-    .filter((name) => name !== form.from_account_name.trim())
-    .filter((name) => {
-      if (!fromCurrency) return true
-      const currency = (accounts.find((row) => row.name.trim() === name)?.currency || '').trim().toUpperCase()
-      if (!currency) return true
-      return form.transfer_currency_mode === 'different' ? currency !== fromCurrency : currency === fromCurrency
-    })
   // 非转账允许不选账户（与 mobile 保持一致，tx.accountId 本来就是 nullable）；
   // 转账必须两端都选（否则无法表达方向）。
-  const canSubmit = Boolean(writeLedgerId.trim()) && (isTransfer
-    ? Boolean(form.from_account_name.trim()) && Boolean(form.to_account_name.trim()) && transferToAmountValid
-    : true)
+  const canSubmit = Boolean(writeLedgerId.trim()) && Number.isFinite(Number(form.amount)) && Number(form.amount) > 0 && (isTransfer
+    ? Boolean(form.from_account_name.trim()) && Boolean(form.to_account_name.trim())
+    : Boolean(form.category_name.trim()))
   const selectedTags = form.tags
   const categoryValue = form.category_name.trim()
-  const defaultTransferCategory = (categories as WorkspaceCategory[]).find(
-    (row) => row.kind === 'transfer' && Number(row.level ?? 1) === 1,
-  ) ?? (categories as WorkspaceCategory[]).find((row) => row.kind === 'transfer')
 
   const applyTxType = (nextType: TxForm['tx_type']) => {
     if (nextType === 'transfer') {
@@ -383,9 +383,8 @@ export function TransactionsPanel({
         tx_type: nextType,
         account_name: '',
         currency: '',
-        transfer_currency_mode: 'same',
-        transfer_to_amount: '',
-        category_name: defaultTransferCategory?.name || '',
+        category_id: '',
+        category_name: '',
         category_kind: 'transfer',
         exclude_from_stats: false,
         exclude_from_budget: false
@@ -393,15 +392,15 @@ export function TransactionsPanel({
       return
     }
     const keepCategory = form.category_kind === nextType ? form.category_name : ''
+    const keepCategoryId = form.category_kind === nextType ? (form.category_id || '') : ''
     onFormChange({
       ...form,
       tx_type: nextType,
       category_kind: nextType,
+      category_id: keepCategoryId,
       category_name: keepCategory,
       from_account_name: '',
       to_account_name: '',
-      transfer_currency_mode: 'same',
-      transfer_to_amount: '',
       // 不计入预算仅 expense 显示;切到 income 时清掉
       exclude_from_budget: nextType === 'expense' ? form.exclude_from_budget : false
     })
@@ -424,6 +423,7 @@ export function TransactionsPanel({
             showCreator={showCreator}
             currentUserId={currentUserId}
             noteDisplayMode={noteDisplayMode}
+            showTransactionTime={showTransactionTime}
             canManage={canWrite}
             onEdit={(row) => {
               onEdit(row)
@@ -456,7 +456,7 @@ export function TransactionsPanel({
             <fieldset disabled={saving || selectingImages} className="grid gap-3 md:grid-cols-2">
               <div className="space-y-1">
               <Label>{t('shell.ledger')}</Label>
-              <Select value={writeLedgerId} onValueChange={onWriteLedgerIdChange} disabled={Boolean(form.editingId) || saving}>
+              <Select value={writeLedgerId || undefined} onValueChange={onWriteLedgerIdChange} disabled={Boolean(form.editingId) || saving}>
                 <SelectTrigger>
                   <SelectValue placeholder={t('shell.ledger')} />
                 </SelectTrigger>
@@ -482,64 +482,17 @@ export function TransactionsPanel({
                 </SelectContent>
               </Select>
             </div>
-            {isTransfer ? (
-              <>
-                <div className="space-y-1">
-                  <Label>{t('transactions.transfer.currencyMode')}</Label>
-                  <Select
-                    value={form.transfer_currency_mode}
-                    onValueChange={(value) =>
-                      onFormChange({
-                        ...form,
-                        transfer_currency_mode: value as TxForm['transfer_currency_mode'],
-                        to_account_name: '',
-                        transfer_to_amount: ''
-                      })
-                    }
-                  >
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="same">{t('transactions.transfer.sameCurrency')}</SelectItem>
-                      <SelectItem value="different">{t('transactions.transfer.differentCurrency')}</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="md:col-span-2 grid gap-3 md:grid-cols-2">
-                  <div className="space-y-1">
-                    <Label>{`${t('transactions.transfer.outAmount')}${fromCurrency ? ` (${fromCurrency})` : ''}`}</Label>
-                    <Input
-                      inputMode="decimal"
-                      placeholder={t('transactions.transfer.outAmount')}
-                      value={form.amount}
-                      onChange={(e) => onFormChange({ ...form, amount: e.target.value })}
-                    />
-                  </div>
-                  {isDifferentCurrencyTransfer ? (
-                    <div className="space-y-1">
-                      <Label>{`${t('transactions.transfer.inAmount')}${toCurrency ? ` (${toCurrency})` : ''}`}</Label>
-                      <Input
-                        inputMode="decimal"
-                        value={form.transfer_to_amount}
-                        onChange={(e) => onFormChange({ ...form, transfer_to_amount: e.target.value })}
-                        placeholder={t('transactions.transfer.inAmount')}
-                      />
-                      {impliedRate != null ? (
-                        <p className="text-xs text-muted-foreground">
-                          {t('transactions.transfer.impliedRate')} 1 {fromCurrency} = {impliedRate.toLocaleString(undefined, { maximumFractionDigits: 8 })} {toCurrency}
-                        </p>
-                      ) : null}
-                    </div>
-                  ) : null}
-                </div>
-              </>
-            ) : (
-              <div className="space-y-1">
-                <Label>{t('transactions.table.amount')}</Label>
-                <Input
-                  placeholder={t('transactions.placeholder.amount')}
-                  value={form.amount}
-                  onChange={(e) => onFormChange({ ...form, amount: e.target.value })}
-                />
+            <div className="space-y-1">
+              <Label>{t('transactions.table.amount')}</Label>
+              <Input
+                placeholder={t('transactions.placeholder.amount')}
+                value={form.amount}
+                onChange={(e) => onFormChange({ ...form, amount: e.target.value })}
+              />
+              {/* v30 多币种:币种另起一行,全宽显示币种全名+国旗(挨金额太窄会截断);
+                  选非本位币 → 账户下拉按币种过滤 + 已选账户清空(币种优先联动,
+                  transfer 不支持)。 */}
+              {form.tx_type !== 'transfer' ? (
                 <CurrencySelectorTrigger
                   value={form.currency || baseCurrency}
                   onChange={(code) =>
@@ -555,62 +508,87 @@ export function TransactionsPanel({
                   ratesToBase={currencyRates}
                   rateBase={baseCurrency}
                 />
-              </div>
-            )}
+              ) : null}
+            </div>
             <div className="space-y-1">
               <Label>{t('transactions.table.time')}</Label>
+              {/* #166:step=1 才能输入 / 回显到秒(step=60 时浏览器把控件值的秒抹成
+                  00,来自 App 的秒一经编辑就丢)。max = 弹窗打开时刻,选择器里选不到
+                  未来;键盘硬输越界时浏览器只标红不拦 onChange,所以在 onChange 里
+                  再 clamp 一次。 */}
               <Input
                 type="datetime-local"
-                step={60}
+                step={1}
+                min={TRANSACTION_TIME_MIN_LOCAL}
+                max={openedAtLocal ?? undefined}
                 value={isoToDatetimeLocal(form.happened_at)}
-                onChange={(e) =>
+                onFocus={() => {
+                  timeEditBaseRef.current = form.happened_at
+                }}
+                onChange={(e) => {
+                  const next = e.target.value
+                  if (isAfterDatetimeLocal(next, openedAtLocal)) {
+                    // 越界:丢弃这次编辑,回到进入时间控件时的值。没拿到焦点事件就退回
+                    // 当前表单值。DOM 里已经是越界值,受控值不变时不会重渲染,必须手动写回。
+                    const original = timeEditBaseRef.current ?? form.happened_at
+                    e.target.value = isoToDatetimeLocal(original)
+                    if (original !== form.happened_at) {
+                      onFormChange({ ...form, happened_at: original })
+                    }
+                    return
+                  }
                   onFormChange({
                     ...form,
-                    happened_at: datetimeLocalToIso(e.target.value, form.happened_at)
+                    happened_at: datetimeLocalToIso(next, form.happened_at)
                   })
-                }
+                }}
               />
             </div>
             <div className="space-y-1">
               <Label>{t('transactions.table.category')}</Label>
-              {/* transfer 也是正式 category kind。默认选中系统「转账」分类，
-                  用户仍可在存在多个 transfer 分类时手动切换。 */}
-              <button
-                type="button"
-                disabled={dictionariesLoading}
-                onClick={() => setCategoryPickerOpen(true)}
-                className="flex h-10 w-full items-center gap-2 rounded-md border border-input bg-muted px-3 py-2 text-left text-sm shadow-sm transition-colors hover:bg-accent/40 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {selectedCategoryRow ? (
-                  <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/15">
-                    <CategoryIcon
-                      icon={selectedCategoryRow.icon}
-                      iconType={selectedCategoryRow.icon_type}
-                      iconCloudFileId={selectedCategoryRow.icon_cloud_file_id}
-                      iconPreviewUrlByFileId={iconPreviewUrlByFileId}
-                      size={16}
-                      className="text-primary"
-                    />
+              {isTransfer ? (
+                <Input disabled value={t('common.none')} />
+              ) : (
+                // 跟同行的 SelectTrigger 视觉对齐:h-10 + bg-muted + border-input,
+                // 图标用 h-6 w-6 圆形塞得进 40px 高度,不撑大行高。
+                <button
+                  type="button"
+                  disabled={dictionariesLoading}
+                  onClick={() => setCategoryPickerOpen(true)}
+                  className="flex h-10 w-full items-center gap-2 rounded-md border border-input bg-muted px-3 py-2 text-left text-sm shadow-sm transition-colors hover:bg-accent/40 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {selectedCategoryRow ? (
+                    <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-primary/15">
+                      <CategoryIcon
+                        icon={selectedCategoryRow.icon}
+                        iconType={selectedCategoryRow.icon_type}
+                        iconCloudFileId={selectedCategoryRow.icon_cloud_file_id}
+                        iconPreviewUrlByFileId={iconPreviewUrlByFileId}
+                        size={16}
+                        className="text-primary"
+                      />
+                    </span>
+                  ) : null}
+                  <span
+                    className={`flex-1 truncate ${
+                      categoryValue ? '' : 'text-muted-foreground'
+                    }`}
+                  >
+                    {categoryValue || t('transactions.placeholder.categoryName')}
                   </span>
-                ) : null}
-                <span className={`flex-1 truncate ${categoryValue ? '' : 'text-muted-foreground'}`}>
-                  {categoryValue || t('transactions.placeholder.categoryName')}
-                </span>
-                <span className="text-xs text-muted-foreground opacity-60">▾</span>
-              </button>
+                  <span className="text-xs text-muted-foreground opacity-60">▾</span>
+                </button>
+              )}
             </div>
 
             {isTransfer ? (
               <>
                 <div className="space-y-1">
                   <Label>{t('transactions.placeholder.fromAccountName')}</Label>
-                  {/* Keep the empty string controlled. Radix uses "" for the placeholder;
-                      switching to undefined makes the Select uncontrolled and can leave a
-                      stale visible account after transfer mode/account changes clear state. */}
                   <Select
-                    value={form.from_account_name}
+                    value={form.from_account_name || undefined}
                     disabled={dictionariesLoading}
-                    onValueChange={(value) => onFormChange({ ...form, from_account_name: value, to_account_name: '', transfer_to_amount: '' })}
+                    onValueChange={(value) => onFormChange({ ...form, from_account_name: value })}
                   >
                     <SelectTrigger>
                       <SelectValue placeholder={t('transactions.placeholder.fromAccountName')} />
@@ -618,7 +596,7 @@ export function TransactionsPanel({
                     <SelectContent>
                       {accountOptionsWithPinned(form.from_account_name).map((name) => (
                         <SelectItem key={name} value={name}>
-                          {name}{accounts.find((row) => row.name.trim() === name)?.currency ? ` (${accounts.find((row) => row.name.trim() === name)?.currency?.toUpperCase()})` : ''}
+                          {name}
                           {hiddenAccountNames.has(name) ? (
                             <span className="ml-1 text-xs text-muted-foreground">
                               {t('accounts.hidden.optionSuffix')}
@@ -632,17 +610,17 @@ export function TransactionsPanel({
                 <div className="space-y-1">
                   <Label>{t('transactions.placeholder.toAccountName')}</Label>
                   <Select
-                    value={form.to_account_name}
+                    value={form.to_account_name || undefined}
                     disabled={dictionariesLoading}
-                    onValueChange={(value) => onFormChange({ ...form, to_account_name: value, transfer_to_amount: '' })}
+                    onValueChange={(value) => onFormChange({ ...form, to_account_name: value })}
                   >
                     <SelectTrigger>
                       <SelectValue placeholder={t('transactions.placeholder.toAccountName')} />
                     </SelectTrigger>
                     <SelectContent>
-                      {transferToAccountOptions.map((name) => (
+                      {accountOptionsWithPinned(form.to_account_name).map((name) => (
                         <SelectItem key={name} value={name}>
-                          {name}{accounts.find((row) => row.name.trim() === name)?.currency ? ` (${accounts.find((row) => row.name.trim() === name)?.currency?.toUpperCase()})` : ''}
+                          {name}
                           {hiddenAccountNames.has(name) ? (
                             <span className="ml-1 text-xs text-muted-foreground">
                               {t('accounts.hidden.optionSuffix')}
@@ -843,13 +821,13 @@ export function TransactionsPanel({
       />
 
       {/* 分类 picker —— 跟 mobile category_selector_dialog 同样的网格 + 子级
-          展开交互。expense / income / transfer 都跟随 form.tx_type。
+          展开交互。expense / income 切换跟随 form.tx_type;转账类型不开 picker。
           移除"未分类"footer —— 非转账交易必选分类(对齐 mobile transaction_editor_page,
           page 层 onSaveTransaction 也会再 guard 一次)。 */}
       <CategoryPickerDialog
         open={categoryPickerOpen}
         onClose={() => setCategoryPickerOpen(false)}
-        kind={form.tx_type}
+        kind={form.tx_type === 'income' ? 'income' : 'expense'}
         rows={categories as WorkspaceCategory[]}
         iconPreviewUrlByFileId={iconPreviewUrlByFileId}
         selectedId={selectedCategoryRow?.id}
@@ -857,6 +835,7 @@ export function TransactionsPanel({
         onSelect={(cat) => {
           onFormChange({
             ...form,
+            category_id: cat.id,
             category_name: cat.name.trim(),
             category_kind: form.tx_type,
           })
@@ -867,26 +846,19 @@ export function TransactionsPanel({
 }
 
 /**
- * 把后端 ISO 时间（可能带 Z / 毫秒 / 时区 offset）转成 `<input type="datetime-local">`
- * 期望的 `YYYY-MM-DDTHH:mm` 字符串。用本地时区展示，避免用户看到的时间跟记录
- * 时间错位一个时区。
+ * 弹窗每次打开时定格「打开时刻」(datetime-local 的本地字符串,精确到秒),作为时间
+ * 控件的上限 —— 选不到未来时间,对齐 App 记账转盘的 `maxDate: DateTime.now()`。
+ * 弹窗开着期间不随时间推进(App 同样是打开即定格);关闭时清空。
+ *
+ * 用「渲染期间调整 state」而不是 ref:首帧就要拿到定格值,否则刚打开的那一帧 max
+ * 还是上一次的旧值。
  */
-function isoToDatetimeLocal(iso: string): string {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-/**
- * datetime-local 返回的本地时间字符串反序列化成后端想要的 ISO。保留原 value
- * 的秒与时区（避免用户只改了分钟却把秒抹 0 + 跨时区）。
- */
-function datetimeLocalToIso(local: string, fallback: string): string {
-  if (!local) return fallback
-  // `new Date('2026-04-17T23:32')` 会按本地时区解析；toISOString() 再转 UTC。
-  const d = new Date(local)
-  if (Number.isNaN(d.getTime())) return fallback
-  return d.toISOString()
+function useOpenedAtLocal(open: boolean): string | null {
+  const [openedAt, setOpenedAt] = useState<string | null>(null)
+  const [wasOpen, setWasOpen] = useState(false)
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    setOpenedAt(open ? isoToDatetimeLocal(new Date().toISOString()) : null)
+  }
+  return openedAt
 }

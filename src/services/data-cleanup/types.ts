@@ -12,12 +12,14 @@ export type OrphanType =
   | 'tx_missing_from_account'    // A3a: 转账 from_account_sync_id 已删
   | 'tx_missing_to_account'      // A3b: 转账 to_account_sync_id 已删
   | 'budget_missing_category'    // A4: 预算 category_sync_id 已删
+  | 'category_missing_parent'    // A4b(1.10.x 上游新增): 子分类的父分类已删除/缺失
   | 'sync_change_missing_entity' // A5/C1: sync_changes 引用实体不存在
   // B 类：附件 / 文件
   | 'attachment_no_ref'          // B1: AttachmentFile 行无 tx/category 引用
   | 'attachment_file_missing'    // B2: storage_path 指向的 R2 对象不存在
   | 'disk_file_no_row'           // B3: R2 有对象但 attachment_files 无行
-  | 'tx_ref_broken_attachment';  // B4: tx.attachments_json 引用 fileId 不存在
+  | 'tx_ref_broken_attachment'   // B4: tx.attachments_json 引用 fileId 不存在
+  | 'attachment_dup_ref'         // B5(本地新增): 同 sha 多行且多行被引用——次行引用迁移到保留行后删除
 
 export interface OrphanRecord {
   type: OrphanType;
@@ -28,6 +30,8 @@ export interface OrphanRecord {
   sync_id?: string;
   file_path?: string; // B 类（R2 key / storage_path）
   size_bytes?: number;
+  /** 是否可安全清理（如父分类已确认删除且无引用）；false 时 UI 只展示不可勾选 */
+  can_clean?: boolean;
   extra?: Record<string, unknown>; // cleaner 内部用
 }
 
@@ -53,6 +57,7 @@ export interface CleanupRecord {
   sync_id?: string;
   file_path?: string;
   size_bytes?: number;
+  can_clean?: boolean;
   extra?: Record<string, unknown>;
 }
 

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useSearchParams } from 'react-router-dom'
 
 import {
   fetchAdminDevices,
   fetchAdminUsers,
+  fetchCloudVersion,
   type AdminDevice,
   type UserAdmin,
 } from '@beecount/api-client'
@@ -21,6 +23,8 @@ import { OpsDevicesPanel } from '@beecount/web-features'
 import { useAuth } from '../../context/AuthContext'
 import { localizeError } from '../../i18n/errors'
 
+import { DeviceSyncDetails } from './DeviceSyncDetails'
+
 type WindowDays = '30' | 'all'
 
 /**
@@ -28,6 +32,17 @@ type WindowDays = '30' | 'all'
  * "窗口" 下拉控制 active_within_days(默认 30 天,全部 = 0 传给后端)。
  */
 export function SettingsDevicesPage() {
+  const [params, setParams] = useSearchParams()
+  const id = params.get('device')
+  if (!id) return <DevicesList />
+  return <DeviceSyncDetails key={id} deviceId={id} onBack={() => {
+    const next = new URLSearchParams(params)
+    next.delete('device')
+    setParams(next, { replace: true })
+  }} />
+}
+
+function DevicesList() {
   const t = useT()
   const toast = useToast()
   const { token, isAdmin, isAdminResolved } = useAuth()
@@ -37,6 +52,7 @@ export function SettingsDevicesPage() {
   const [listUserFilter, setListUserFilter] = useState('__all__')
   const [windowDays, setWindowDays] = useState<WindowDays>('30')
   const [adminUsers, setAdminUsers] = useState<UserAdmin[]>([])
+  const [recommendedAppVersion, setRecommendedAppVersion] = useState<string | null>(null)
 
   const notifyError = useCallback(
     (err: unknown) => toast.error(localizeError(err, t), t('notice.error')),
@@ -74,6 +90,22 @@ export function SettingsDevicesPage() {
       cancelled = true
     }
   }, [token, isAdmin, isAdminResolved, notifyError])
+
+  useEffect(() => {
+    let cancelled = false
+    void fetchCloudVersion()
+      .then((info) => {
+        if (!cancelled) {
+          setRecommendedAppVersion(info.recommended_app_version ?? null)
+        }
+      })
+      .catch(() => {
+        // Ignore version lookup failures on the devices list.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     if (!isAdminResolved) return
@@ -114,7 +146,11 @@ export function SettingsDevicesPage() {
           </SelectContent>
         </Select>
       </div>
-      <OpsDevicesPanel rows={rows} onReload={() => void refresh()} />
+      <OpsDevicesPanel
+        rows={rows}
+        onReload={() => void refresh()}
+        recommendedAppVersion={recommendedAppVersion}
+      />
     </div>
   )
 }

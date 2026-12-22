@@ -15,6 +15,7 @@ import { Hono } from 'hono';
 import { zValidator } from '@hono/zod-validator';
 import { z } from 'zod';
 import { randomUUID } from 'crypto';
+import { newSyncId } from '../lib/sync-id';
 import { parseCsvText, detectSourceFormat, suggestMapping } from '../services/import_data/parser';
 import { applyMapping } from '../services/import_data/transformer';
 import { buildExistingSets, computeStats } from '../services/import_data/stats';
@@ -22,7 +23,7 @@ import type { ImportFieldMapping, ImportData, ImportTransaction } from '../servi
 import { makeDefaultMapping, isMappingComplete } from '../services/import_data/schema';
 import { serverLogger } from '../lib/logger';
 import { normalizeTransactionAccounts } from '../lib/transaction-normalization';
-import { resolveTransactionCategory } from '../lib/transfer-category';
+import { httpError, httpErrorPayload, validationError } from '../lib/http-error';
 
 function nowUtc(): string { return new Date().toISOString(); }
 
@@ -151,17 +152,16 @@ function mappingToPayload(m: ImportFieldMapping): Record<string, unknown> {
   };
 }
 
-function buildTxPayload(tx: ImportTransaction, autoTags: string[]): Record<string, unknown> {
+function buildTxPayload(tx: ImportTransaction, autoTags: string[], categoryId: string | null = null): Record<string, unknown> {
   const allTags = [...new Set([...tx.tagNames, ...autoTags])];
   return {
     type: tx.txType,
     amount: tx.amount,
-    transferToAmount: tx.txType === 'transfer' ? (tx.transferToAmount ?? null) : null,
     happenedAt: tx.happenedAt.slice(0, 10),
     note: tx.note ?? null,
-    categoryId: tx.categoryId ?? null,
     categoryName: tx.categoryName ?? null,
-    categoryKind: tx.categoryKind ?? null,
+    // #157：导入交易带出 category_id（能解析到字典时），App 端按 ID 关联分类
+    ...(categoryId ? { categoryId } : {}),
     accountName: tx.accountName ?? null,
     fromAccountName: tx.fromAccountName ?? null,
     toAccountName: tx.toAccountName ?? null,
@@ -176,188 +176,232 @@ importRouter.post('/upload', async (c) => {
   const userId = c.get('userId');
   const db = c.env.DB;
 
-  try {
-    const formData = await c.req.formData();
-    const file = formData.get('file') as File | null;
-    if (!file) return c.json({ error: 'No file provided' }, 400);
+  const formData = await c.req.formData();
+  const file = formData.get('file') as File | null;
+  // 对齐原版 File(...) 必填：缺失 → 422 验证 envelope
+  if (!file) return validationError(c, [{
+    type: 'missing',
+    loc: ['body', 'file'],
+    msg: 'Field required',
+    input: null,
+  }]);
 
-    const fileName = file.name || 'import.csv';
-    if (file.size > 10 * 1024 * 1024) {
-      return c.json({ error: 'File too large (max 10MB)', error_code: 'IMPORT_FILE_TOO_LARGE', limit_bytes: 10 * 1024 * 1024 }, 413);
-    }
-    const fileBuffer = await file.arrayBuffer();
-    const bytes = new Uint8Array(fileBuffer);
+  const fileName = file.name || 'import.csv';
+  const fileBuffer = await file.arrayBuffer();
+  const bytes = new Uint8Array(fileBuffer);
 
-    // 读取前端的 target_ledger_id（原版 Python 支持从 formData 获取）
-    const formTargetLedgerId = (formData.get('target_ledger_id') as string) || null;
-
-    const isXlsx = fileName.toLowerCase().endsWith('.xlsx') ||
-      (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04);
-
-    let importData: ImportData;
-    if (isXlsx) {
-      // 使用 xlsx 库解析 Excel 文件
-      let text: string;
-      try {
-        const XLSX = require('xlsx');
-        const wb = XLSX.read(fileBuffer, { type: 'array' });
-        const firstSheet = wb.Sheets[wb.SheetNames[0]];
-        if (!firstSheet) {
-          return c.json({ error: 'No sheets found in Excel file', error_code: 'IMPORT_XLSX_PARSE_FAILED' }, 400);
-        }
-        const jsonData = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
-        // 转换为 CSV 格式文本，再用 parseCsvText 解析
-        text = (jsonData as any[]).map((row: any) => (Array.isArray(row) ? row.join(',') : '')).join('\n');
-      } catch (exc) {
-        return c.json({ error: 'Failed to parse Excel file: ' + (exc as Error).message, error_code: 'IMPORT_XLSX_PARSE_FAILED' }, 400);
-      }
-      importData = parseCsvText(text);
-    } else {
-      // Try UTF-8 first, then GBK
-      let text: string;
-      try {
-        text = new TextDecoder('utf-8').decode(bytes);
-        // 验证是否为有效 UTF-8（含有非法替换字符则 fallback 到 GBK）
-        if (text.includes('\uFFFD')) throw new Error('invalid utf-8');
-      } catch {
-        try {
-          text = new TextDecoder('gbk').decode(bytes);
-        } catch {
-          return c.json({ error: 'Failed to decode file', error_code: 'IMPORT_DECODE_FAILED' }, 400);
-        }
-      }
-      importData = parseCsvText(text);
-    }
-
-    if (!importData.rows.length) {
-      return c.json({ error: 'No rows found in file', error_code: 'IMPORT_NO_ROWS' }, 400);
-    }
-
-    if (importData.rows.length > 50000) {
-      return c.json({ error: 'Too many rows (max 50000)', error_code: 'IMPORT_TOO_MANY_ROWS', limit_rows: 50000 }, 413);
-    }
-
-    const token = randomUUID();
-    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
-
-    const session: ImportSession = {
-      token, userId, fileName,
-      data: importData,
-      mapping: importData.suggestedMapping,
-      targetLedgerId: formTargetLedgerId,
-      dedupStrategy: 'skip_duplicates',
-      autoTagNames: [],
-      status: 'pending',
-      createdAt: nowUtc(),
-      expiresAt,
-    };
-
-    await saveSession(c.env, userId, session);
-
-    // Apply mapping to get sample transactions
-    const sampleTxs = applyMapping(importData.rows, importData.suggestedMapping);
-    const sampleTransactions = sampleTxs.slice(0, 10).map(tx => ({
-      tx_type: tx.txType,
-      amount: String(tx.amount),
-      happened_at: tx.happenedAt,
-      note: tx.note ?? null,
-      category_name: tx.categoryName ?? null,
-      parent_category_name: tx.parentCategoryName ?? null,
-      account_name: tx.accountName ?? null,
-      from_account_name: tx.fromAccountName ?? null,
-      to_account_name: tx.toAccountName ?? null,
-      tag_names: tx.tagNames,
-      source_row_number: tx.sourceRowNumber,
-    }));
-
-    // 计算完整统计（如果有目标账本，则计算匹配数）
-    let expenseTotal = 0, incomeTotal = 0, transferCount = 0;
-    let timeMin: string | null = null, timeMax: string | null = null;
-    const catSet = new Set<string>(), acctSet = new Set<string>(), tagSet = new Set<string>();
-    let matchedAccountNames: string[] = [];
-    let matchedCategoryNames: string[] = [];
-    let matchedTagNames: string[] = [];
-    let skippedDedup = 0;
-
-    let existing = { txKeys: new Set<string>(), categoryNames: new Set<string>(), accountNames: new Set<string>(), tagNames: new Set<string>() };
-    if (formTargetLedgerId) {
-      existing = await buildExistingSets(db, formTargetLedgerId, userId);
-    }
-
-    for (const tx of sampleTxs) {
-      const amt = Number(tx.amount) || 0;
-      if (tx.txType === 'expense') expenseTotal += amt;
-      else if (tx.txType === 'income') incomeTotal += amt;
-      else if (tx.txType === 'transfer') transferCount++;
-      if (!timeMin || tx.happenedAt < timeMin) timeMin = tx.happenedAt;
-      if (!timeMax || tx.happenedAt > timeMax) timeMax = tx.happenedAt;
-      if (tx.categoryName) catSet.add(tx.categoryName);
-      if (tx.accountName) acctSet.add(tx.accountName);
-      if (tx.fromAccountName) acctSet.add(tx.fromAccountName);
-      if (tx.toAccountName) acctSet.add(tx.toAccountName);
-      for (const t of tx.tagNames) tagSet.add(t);
-
-      // 计算匹配数
-      if (formTargetLedgerId) {
-        const key = `${tx.amount}|${(tx.happenedAt || '').slice(0, 10)}`;
-        if (existing.txKeys.has(key)) skippedDedup++;
-        if (tx.accountName && existing.accountNames.has(tx.accountName)) matchedAccountNames.push(tx.accountName);
-        if (tx.categoryName && existing.categoryNames.has(tx.categoryName)) matchedCategoryNames.push(tx.categoryName);
-        for (const t of tx.tagNames) {
-          if (existing.tagNames.has(t)) matchedTagNames.push(t);
-        }
-      }
-    }
-
-    const newAccountNames = [...acctSet].filter(n => !existing.accountNames.has(n));
-
+  // 对齐原版：空文件 → IMPORT_EMPTY_FILE（dict detail 无 message 键 → "Request failed"）
+  if (!bytes.length) {
     return c.json({
-      import_token: token,
-      expires_at: expiresAt,
-      source_format: importData.sourceFormat,
-      headers: importData.headers,
-      suggested_mapping: mappingToPayload(importData.suggestedMapping),
-      current_mapping: mappingToPayload(importData.suggestedMapping),
-      target_ledger_id: formTargetLedgerId,
-      dedup_strategy: 'skip_duplicates',
-      auto_tag_names: [],
-      stats: {
-        total_rows: importData.rows.length,
-        time_range_start: timeMin ? timeMin.slice(0, 10) : null,
-        time_range_end: timeMax ? timeMax.slice(0, 10) : null,
-        total_signed_amount: String(incomeTotal - expenseTotal),
-        by_type: {
-          expense_count: sampleTxs.filter(t => t.txType === 'expense').length,
-          expense_total: String(expenseTotal),
-          income_count: sampleTxs.filter(t => t.txType === 'income').length,
-          income_total: String(incomeTotal),
-          transfer_count: transferCount,
-        },
-        accounts: {
-          new_names: [...new Set(formTargetLedgerId ? newAccountNames : [...acctSet])],
-          matched_names: [...new Set(matchedAccountNames)],
-        },
-        categories: {
-          new_names: [...new Set(formTargetLedgerId ? [...catSet].filter(n => !existing.categoryNames.has(n)) : [...catSet])],
-          matched_names: [...new Set(matchedCategoryNames)],
-        },
-        tags: {
-          new_names: [...new Set(formTargetLedgerId ? [...tagSet].filter(t => !existing.tagNames.has(t)) : [...tagSet])],
-          matched_names: [...new Set(matchedTagNames)],
-        },
-        skipped_dedup: skippedDedup,
-        parse_errors: [],
-        parse_errors_total: 0,
-        parse_warnings: importData.parseWarnings,
-        parse_warnings_total: importData.parseWarnings.length,
-      },
-      sample_rows: importData.rows.slice(0, 10).map(r => r.cells),
-      sample_transactions: sampleTransactions,
-    });
-  } catch (err) {
-    serverLogger.error('src.routers.import', '[IMPORT] Upload failed:', err);
-    return c.json({ error: 'Failed to parse file', error_code: 'IMPORT_PARSE_FAILED' }, 400);
+      ...httpErrorPayload(400, 'Request failed', c.req.header('cf-ray') || ''),
+      error_code: 'IMPORT_EMPTY_FILE',
+    }, 400);
   }
+
+  // 对齐原版 import 上传错误：dict detail 无 message 键 → envelope message "Request failed"，
+  // error_code 等作为顶层额外字段（_http_exception_handler 的 extra_fields 语义）
+  if (bytes.length > 10 * 1024 * 1024) {
+    return c.json({
+      ...httpErrorPayload(413, 'Request failed', c.req.header('cf-ray') || ''),
+      error_code: 'IMPORT_FILE_TOO_LARGE',
+      limit_bytes: 10 * 1024 * 1024,
+    }, 413);
+  }
+
+  // 读取前端的 target_ledger_id（原版 Python 支持从 formData 获取）
+  const formTargetLedgerId = (formData.get('target_ledger_id') as string) || null;
+  // 客户端本地时区相对 UTC 的分钟偏移（东为正，UTC+8 = 480）— issue #314
+  const formTzOffset = (formData.get('tz_offset_minutes') as string) || null;
+
+  const isXlsx = fileName.toLowerCase().endsWith('.xlsx') ||
+    (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04);
+
+  let importData: ImportData;
+  if (isXlsx) {
+    // 使用 xlsx 库解析 Excel 文件
+    let text: string;
+    try {
+      const XLSX = require('xlsx');
+      const wb = XLSX.read(fileBuffer, { type: 'array' });
+      // 对齐原版 parse_excel_bytes：无 sheet → 空 rows（走到下方 IMPORT_NO_ROWS）；
+      // 多 sheet 只取第一个，后续 sheet 静默忽略
+      const firstSheet = wb.Sheets[wb.SheetNames[0]];
+      const jsonData = firstSheet ? XLSX.utils.sheet_to_json(firstSheet, { header: 1 }) : [];
+      // 转换为 CSV 格式文本，再用 parseCsvText 解析
+      text = (jsonData as any[]).map((row: any) => (Array.isArray(row) ? row.join(',') : '')).join('\n');
+    } catch (exc) {
+      // 对齐原版 except RuntimeError：detail={"error_code":…, "message": str(exc)}
+      // → envelope message 为异常原文
+      serverLogger.warn('import.xlsx', `import.xlsx parse failed: ${(exc as Error).message}`);
+      return c.json({
+        ...httpErrorPayload(400, (exc as Error).message, c.req.header('cf-ray') || ''),
+        error_code: 'IMPORT_XLSX_PARSE_FAILED',
+      }, 400);
+    }
+    importData = parseCsvText(text);
+  } else {
+    // Try UTF-8 first, then GBK
+    let text: string;
+    try {
+      text = new TextDecoder('utf-8').decode(bytes);
+      // 验证是否为有效 UTF-8（含有非法替换字符则 fallback 到 GBK）
+      if (text.includes('\uFFFD')) throw new Error('invalid utf-8');
+    } catch {
+      try {
+        text = new TextDecoder('gbk').decode(bytes);
+      } catch {
+        // 对齐原版：dict detail 无 message 键 → "Request failed"
+        return c.json({
+          ...httpErrorPayload(400, 'Request failed', c.req.header('cf-ray') || ''),
+          error_code: 'IMPORT_DECODE_FAILED',
+        }, 400);
+      }
+    }
+    importData = parseCsvText(text);
+  }
+
+  if (!importData.rows.length) {
+    // 对齐原版：dict detail 无 message 键 → "Request failed"
+    return c.json({
+      ...httpErrorPayload(400, 'Request failed', c.req.header('cf-ray') || ''),
+      error_code: 'IMPORT_NO_ROWS',
+    }, 400);
+  }
+
+  if (importData.rows.length > 50000) {
+    // 对齐原版：413 + dict detail（无 message）→ "Request failed" + limit_rows 额外字段；
+    // _STATUS_ERROR_CODE_MAP 无 413 → code 兜底 INTERNAL_ERROR，与原版一致
+    return c.json({
+      ...httpErrorPayload(413, 'Request failed', c.req.header('cf-ray') || ''),
+      error_code: 'IMPORT_TOO_MANY_ROWS',
+      limit_rows: 50000,
+    }, 413);
+  }
+
+  // 把客户端时区偏移写进 suggested_mapping — sample_transactions / 后续
+  // preview / execute 全程继承（对齐原版 endpoints.py upload）
+  if (formTzOffset !== null && formTzOffset !== '') {
+    const tzNum = Number(formTzOffset);
+    if (Number.isFinite(tzNum)) importData.suggestedMapping.tzOffsetMinutes = tzNum;
+  }
+
+  const token = randomUUID();
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+  const session: ImportSession = {
+    token, userId, fileName,
+    data: importData,
+    mapping: importData.suggestedMapping,
+    targetLedgerId: formTargetLedgerId,
+    dedupStrategy: 'skip_duplicates',
+    autoTagNames: [],
+    status: 'pending',
+    createdAt: nowUtc(),
+    expiresAt,
+  };
+
+  await saveSession(c.env, userId, session);
+
+  // Apply mapping to get sample transactions
+  const sampleTxs = applyMapping(importData.rows, importData.suggestedMapping);
+  const sampleTransactions = sampleTxs.slice(0, 10).map(tx => ({
+    tx_type: tx.txType,
+    amount: String(tx.amount),
+    happened_at: tx.happenedAt,
+    note: tx.note ?? null,
+    category_name: tx.categoryName ?? null,
+    parent_category_name: tx.parentCategoryName ?? null,
+    account_name: tx.accountName ?? null,
+    from_account_name: tx.fromAccountName ?? null,
+    to_account_name: tx.toAccountName ?? null,
+    tag_names: tx.tagNames,
+    source_row_number: tx.sourceRowNumber,
+  }));
+
+  // 计算完整统计（如果有目标账本，则计算匹配数）
+  let expenseTotal = 0, incomeTotal = 0, transferCount = 0;
+  let timeMin: string | null = null, timeMax: string | null = null;
+  const catSet = new Set<string>(), acctSet = new Set<string>(), tagSet = new Set<string>();
+  let matchedAccountNames: string[] = [];
+  let matchedCategoryNames: string[] = [];
+  let matchedTagNames: string[] = [];
+  let skippedDedup = 0;
+
+  let existing = { txKeys: new Set<string>(), categoryNames: new Set<string>(), accountNames: new Set<string>(), tagNames: new Set<string>() };
+  if (formTargetLedgerId) {
+    existing = await buildExistingSets(db, formTargetLedgerId);
+  }
+
+  for (const tx of sampleTxs) {
+    const amt = Number(tx.amount) || 0;
+    if (tx.txType === 'expense') expenseTotal += amt;
+    else if (tx.txType === 'income') incomeTotal += amt;
+    else if (tx.txType === 'transfer') transferCount++;
+    if (!timeMin || tx.happenedAt < timeMin) timeMin = tx.happenedAt;
+    if (!timeMax || tx.happenedAt > timeMax) timeMax = tx.happenedAt;
+    if (tx.categoryName) catSet.add(tx.categoryName);
+    if (tx.accountName) acctSet.add(tx.accountName);
+    if (tx.fromAccountName) acctSet.add(tx.fromAccountName);
+    if (tx.toAccountName) acctSet.add(tx.toAccountName);
+    for (const t of tx.tagNames) tagSet.add(t);
+
+    // 计算匹配数
+    if (formTargetLedgerId) {
+      const key = `${tx.amount}|${(tx.happenedAt || '').slice(0, 10)}`;
+      if (existing.txKeys.has(key)) skippedDedup++;
+      if (tx.accountName && existing.accountNames.has(tx.accountName)) matchedAccountNames.push(tx.accountName);
+      if (tx.categoryName && existing.categoryNames.has(tx.categoryName)) matchedCategoryNames.push(tx.categoryName);
+      for (const t of tx.tagNames) {
+        if (existing.tagNames.has(t)) matchedTagNames.push(t);
+      }
+    }
+  }
+
+  const newAccountNames = [...acctSet].filter(n => !existing.accountNames.has(n));
+
+  return c.json({
+    import_token: token,
+    expires_at: expiresAt,
+    source_format: importData.sourceFormat,
+    headers: importData.headers,
+    suggested_mapping: mappingToPayload(importData.suggestedMapping),
+    current_mapping: mappingToPayload(importData.suggestedMapping),
+    target_ledger_id: formTargetLedgerId,
+    dedup_strategy: 'skip_duplicates',
+    auto_tag_names: [],
+    stats: {
+      total_rows: importData.rows.length,
+      time_range_start: timeMin ? timeMin.slice(0, 10) : null,
+      time_range_end: timeMax ? timeMax.slice(0, 10) : null,
+      total_signed_amount: String(incomeTotal - expenseTotal),
+      by_type: {
+        expense_count: sampleTxs.filter(t => t.txType === 'expense').length,
+        expense_total: String(expenseTotal),
+        income_count: sampleTxs.filter(t => t.txType === 'income').length,
+        income_total: String(incomeTotal),
+        transfer_count: transferCount,
+      },
+      accounts: {
+        new_names: [...new Set(formTargetLedgerId ? newAccountNames : [...acctSet])],
+        matched_names: [...new Set(matchedAccountNames)],
+      },
+      categories: {
+        new_names: [...new Set(formTargetLedgerId ? [...catSet].filter(n => !existing.categoryNames.has(n)) : [...catSet])],
+        matched_names: [...new Set(matchedCategoryNames)],
+      },
+      tags: {
+        new_names: [...new Set(formTargetLedgerId ? [...tagSet].filter(t => !existing.tagNames.has(t)) : [...tagSet])],
+        matched_names: [...new Set(matchedTagNames)],
+      },
+      skipped_dedup: skippedDedup,
+      parse_errors: [],
+      parse_errors_total: 0,
+      parse_warnings: importData.parseWarnings,
+      parse_warnings_total: importData.parseWarnings.length,
+    },
+    sample_rows: importData.rows.slice(0, 10).map(r => r.cells),
+    sample_transactions: sampleTransactions,
+  });
 });
 
 // ==================== POST /{token}/preview ====================
@@ -369,8 +413,9 @@ importRouter.post('/:token/preview', zValidator('json', ImportPreviewSchema), as
   const req = c.req.valid('json');
 
   const session = await getSession(c.env, userId, token);
-  if (!session) return c.json({ error: 'Import token not found or expired', error_code: 'IMPORT_TOKEN_EXPIRED' }, 404);
-  if (session.status === 'cancelled') return c.json({ error: 'Import cancelled' }, 400);
+  // 对齐原版：410 + dict detail 无 message 键 → "Request failed"
+  if (!session) return c.json({ ...httpErrorPayload(410, 'Request failed', c.req.header('cf-ray') || ''), error_code: 'IMPORT_TOKEN_EXPIRED' }, 410);
+  if (session.status === 'cancelled') return c.json({ ...httpErrorPayload(410, 'Request failed', c.req.header('cf-ray') || ''), error_code: 'IMPORT_TOKEN_EXPIRED' }, 410);
 
   const mapping = req.mapping ? mappingToInternal(req.mapping as Record<string, unknown>) : session.mapping;
   const targetLedgerId = req.target_ledger_id ?? session.targetLedgerId;
@@ -385,7 +430,7 @@ importRouter.post('/:token/preview', zValidator('json', ImportPreviewSchema), as
   // Compute stats
   let existing = { txKeys: new Set<string>(), categoryNames: new Set<string>(), accountNames: new Set<string>(), tagNames: new Set<string>() };
   if (targetLedgerId) {
-    existing = await buildExistingSets(db, targetLedgerId, userId);
+    existing = await buildExistingSets(db, targetLedgerId);
   }
   const stats = computeStats(txs, existing, session.data.rows, mapping);
 
@@ -492,9 +537,11 @@ importRouter.post('/:token/execute', async (c) => {
   const token = c.req.param('token');
 
   const session = await getSession(c.env, userId, token);
-  if (!session) return c.json({ error: 'Import token not found or expired', error_code: 'IMPORT_TOKEN_EXPIRED' }, 410);
-  if (session.status === 'cancelled') return c.json({ error: 'Import cancelled' }, 400);
-  if (session.status === 'executing') return c.json({ error: 'Import already in progress' }, 409);
+  // 对齐原版：取消即删 token，token 不存在/已取消 → 410 IMPORT_TOKEN_EXPIRED（"Request failed"）
+  if (!session || session.status === 'cancelled') {
+    return c.json({ ...httpErrorPayload(410, 'Request failed', c.req.header('cf-ray') || ''), error_code: 'IMPORT_TOKEN_EXPIRED' }, 410);
+  }
+  if (session.status === 'executing') return httpError(c, 409, 'Import already in progress');
 
   const mapping = session.mapping;
   const targetLedgerId = session.targetLedgerId;
@@ -502,17 +549,25 @@ importRouter.post('/:token/execute', async (c) => {
   const autoTagNames = session.autoTagNames;
 
   if (!targetLedgerId) {
-    return c.json({ error: 'target_ledger_id is required', error_code: 'IMPORT_MISSING_LEDGER' }, 400);
+    // 对齐原版 execute：IMPORT_NO_TARGET_LEDGER（dict 无 message → "Request failed"）
+    return c.json({
+      ...httpErrorPayload(400, 'Request failed', c.req.header('cf-ray') || ''),
+      error_code: 'IMPORT_NO_TARGET_LEDGER',
+    }, 400);
   }
 
   // Validate ledger access（支持所有者 + 共享成员）
   const ledger = await db
-    .prepare('SELECT l.id, l.external_id FROM ledgers l WHERE l.external_id = ? AND (l.user_id = ? OR l.id IN (SELECT ledger_id FROM ledger_members WHERE user_id = ?))')
+    .prepare('SELECT l.id, l.external_id, l.user_id FROM ledgers l WHERE l.external_id = ? AND (l.user_id = ? OR l.id IN (SELECT ledger_id FROM ledger_members WHERE user_id = ?))')
     .bind(targetLedgerId, userId, userId)
-    .first<{ id: string; external_id: string }>();
+    .first<{ id: string; external_id: string; user_id: string }>();
 
   if (!ledger) {
-    return c.json({ error: 'Ledger not found', error_code: 'IMPORT_LEDGER_NOT_FOUND' }, 404);
+    // 对齐原版 _resolve_target_ledger：404 + dict 无 message → "Request failed"（code 走 404 → NOT_FOUND）
+    return c.json({
+      ...httpErrorPayload(404, 'Request failed', c.req.header('cf-ray') || ''),
+      error_code: 'IMPORT_LEDGER_NOT_FOUND',
+    }, 404);
   }
 
   // Mark as executing
@@ -527,7 +582,7 @@ importRouter.post('/:token/execute', async (c) => {
   const txs = applyMapping(session.data.rows, mapping);
 
   // Get existing sets for dedup
-  const existing = await buildExistingSets(db, targetLedgerId, userId);
+  const existing = await buildExistingSets(db, targetLedgerId);
 
   // SSE stream for execution progress
   const encoder = new TextEncoder();
@@ -549,6 +604,24 @@ importRouter.post('/:token/execute', async (c) => {
         insertedChangeIds = [];
         insertedSyncIds = [];
 
+        // #157（对齐上游 _do_execute）：建 (name, kind, parentName) → syncId 索引，导入的交易
+        // 带出 category_id（含直接记在一级分类与二级子分类的混合场景）。分类按账本 owner 字典。
+        const ownerCatRows = await db.prepare(
+          'SELECT sync_id, name, kind, parent_name FROM user_category_projection WHERE user_id = ?'
+        ).bind(ledger.user_id).all<{ sync_id: string; name: string | null; kind: string | null; parent_name: string | null }>();
+        const catExact = new Map<string, string>();
+        const catByNameKind = new Map<string, string>();
+        for (const row of ownerCatRows.results) {
+          const sid = String(row.sync_id ?? '').trim();
+          const cname = String(row.name ?? '').trim();
+          const ckind = String(row.kind ?? '').trim();
+          const pname = String(row.parent_name ?? '').trim();
+          if (!sid || !cname || !ckind) continue;
+          catExact.set(`${cname}\u0000${ckind}\u0000${pname}`, sid);
+          const nk = `${cname}\u0000${ckind}`;
+          if (!catByNameKind.has(nk)) catByNameKind.set(nk, sid);
+        }
+
         for (let i = 0; i < txs.length; i++) {
           const tx = txs[i];
 
@@ -560,16 +633,17 @@ importRouter.post('/:token/execute', async (c) => {
           }
 
           try {
-            const resolvedCategory = await resolveTransactionCategory(db, userId, tx.txType, {
-              categoryId: tx.categoryId ?? null,
-              categoryName: tx.categoryName ?? null,
-              categoryKind: tx.categoryKind ?? null,
-            });
-            tx.categoryId = resolvedCategory.categoryId;
-            tx.categoryName = resolvedCategory.categoryName;
-            tx.categoryKind = resolvedCategory.categoryKind;
-            const payload = buildTxPayload(tx, autoTagNames);
-            const syncId = randomUUID();
+            // 解析 category_id：精确 (name, kind, parentName) 优先，其次 (name, kind)；转账无分类
+            let resolvedCategoryId: string | null = null;
+            if (tx.txType !== 'transfer' && tx.categoryName) {
+              const pname = (tx.parentCategoryName ?? '').trim();
+              resolvedCategoryId = catExact.get(`${tx.categoryName}\u0000${tx.txType}\u0000${pname}`)
+                ?? catByNameKind.get(`${tx.categoryName}\u0000${tx.txType}`)
+                ?? null;
+            }
+            const categoryId = tx.categoryId ?? resolvedCategoryId;
+            const payload = buildTxPayload(tx, autoTagNames, categoryId);
+            const syncId = newSyncId('tx');
             const now = nowUtc();
             const happenedAt = (tx.happenedAt || now).slice(0, 10);
             const allTags = [...new Set([...tx.tagNames, ...autoTagNames])];
@@ -604,24 +678,24 @@ importRouter.post('/:token/execute', async (c) => {
                   tags_csv, tag_sync_ids_json, tx_index, source_change_id,
                   exclude_from_stats, exclude_from_budget,
                   created_by_user_id, last_edited_by_user_id,
-                  currency_code, native_amount, transfer_to_amount)
+                  currency_code, native_amount)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT last_insert_rowid()),
-                  ?, ?, ?, ?, ?, ?, ?)`
+                  ?, ?, ?, ?, ?, ?)`
               ).bind(
                 ledger.id, syncId, userId,
                 tx.txType, tx.amount, happenedAt,
                 tx.note ?? null,
-                tx.categoryId ?? null, tx.categoryName ?? null, tx.categoryKind ?? null,
+                categoryId, tx.categoryName ?? null, tx.categoryKind ?? (categoryId ? tx.txType : null),
                 txAccountCols.account_sync_id, txAccountCols.account_name,
                 txAccountCols.from_account_sync_id, txAccountCols.from_account_name,
                 txAccountCols.to_account_sync_id, txAccountCols.to_account_name,
                 tagsCsv, tx.tagIds ? JSON.stringify(tx.tagIds) : null,
                 0,
-                tx.excludeFromStats != null ? (tx.excludeFromStats ? 1 : 0) : null,
-                tx.excludeFromBudget != null ? (tx.excludeFromBudget ? 1 : 0) : null,
+                // 对齐上游导入（缺省 False）；列是 NOT NULL，缺省不能绑 NULL
+                tx.excludeFromStats ? 1 : 0,
+                tx.excludeFromBudget ? 1 : 0,
                 userId, userId,
                 tx.currencyCode ?? null, tx.nativeAmount ?? tx.amount,
-                tx.txType === 'transfer' ? (tx.transferToAmount ?? null) : null,
               ),
             ]);
 
@@ -720,13 +794,15 @@ importRouter.delete('/:token', async (c) => {
   const userId = c.get('userId');
   const token = c.req.param('token');
 
+  // 对齐原版 cancel_token:删除 token,返回 cancelled 布尔
   const session = await getSession(c.env, userId, token);
+  let cancelled = false;
   if (session) {
-    session.status = 'cancelled';
-    await saveSession(c.env, userId, session);
+    await deleteSession(c.env, userId, token);
+    cancelled = true;
   }
 
-  return c.json({ ok: true });
+  return c.json({ cancelled });
 });
 
 export default importRouter;

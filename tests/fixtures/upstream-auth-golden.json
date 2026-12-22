@@ -1,0 +1,212 @@
+{
+  "steps": [
+    {
+      "name": "register",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/register",
+        "json": {
+          "email": "authtest@example.com",
+          "password": "password123",
+          "client_type": "web",
+          "device_name": "CI"
+        }
+      },
+      "status": 200,
+      "result": {
+        "user": {
+          "email": "authtest@example.com",
+          "is_admin": false
+        },
+        "expires_in": 3600,
+        "scopes": [
+          "web_read",
+          "web_write",
+          "ops_write"
+        ]
+      }
+    },
+    {
+      "name": "register_dup",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/register",
+        "json": {
+          "email": "authtest@example.com",
+          "password": "password123",
+          "client_type": "web",
+          "device_name": "CI"
+        }
+      },
+      "status": 409,
+      "result": {
+        "error": {
+          "code": "AUTH_EMAIL_EXISTS",
+          "message": "Email already exists",
+          "request_id": "b59c623e0b5744d3b017eb5eada929d6"
+        },
+        "detail": "Email already exists"
+      }
+    },
+    {
+      "name": "register_weak",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/register",
+        "json": {
+          "email": "weak@example.com",
+          "password": "short",
+          "client_type": "web"
+        }
+      },
+      "status": 422,
+      "result": {
+        "error": {
+          "code": "VALIDATION_ERROR",
+          "message": "Request validation failed",
+          "request_id": "1844208594cd42d290b541144c0608a9"
+        },
+        "detail": "Request validation failed",
+        "validation": [
+          {
+            "type": "string_too_short",
+            "loc": [
+              "body",
+              "password"
+            ],
+            "msg": "String should have at least 6 characters",
+            "input": "short",
+            "ctx": {
+              "min_length": 6
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "register_bademail",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/register",
+        "json": {
+          "email": "notanemail",
+          "password": "password123",
+          "client_type": "web"
+        }
+      },
+      "status": 422,
+      "result": {
+        "error": {
+          "code": "VALIDATION_ERROR",
+          "message": "Request validation failed",
+          "request_id": "ca62767d02fe466cbb5558578fcb4957"
+        },
+        "detail": "Request validation failed",
+        "validation": [
+          {
+            "type": "value_error",
+            "loc": [
+              "body",
+              "email"
+            ],
+            "msg": "Value error, Invalid email format",
+            "input": "notanemail",
+            "ctx": {
+              "error": "Invalid email format"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "login",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/login",
+        "json": {
+          "email": "authtest@example.com",
+          "password": "password123",
+          "client_type": "web"
+        }
+      },
+      "status": 200,
+      "result": {
+        "requires_2fa": false,
+        "user": {
+          "email": "authtest@example.com",
+          "is_admin": false
+        },
+        "expires_in": 3600,
+        "scopes": [
+          "web_read",
+          "web_write",
+          "ops_write"
+        ],
+        "available_methods": []
+      }
+    },
+    {
+      "name": "login_wrong",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/login",
+        "json": {
+          "email": "authtest@example.com",
+          "password": "wrongpass",
+          "client_type": "web"
+        }
+      },
+      "status": 401,
+      "result": {
+        "error": {
+          "code": "AUTH_INVALID_CREDENTIALS",
+          "message": "Invalid credentials",
+          "request_id": "c804f8e9b7e64b0ba014d6238a02d17f"
+        },
+        "detail": "Invalid credentials"
+      }
+    },
+    {
+      "name": "refresh",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/refresh",
+        "json": {
+          "refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJiNmJkOWY4Mi1mYjA5LTQ5OGQtYmRkMy0zZWQ3YjM0NDhiYjQiLCJ0eXBlIjoicmVmcmVzaCIsImNsaWVudF90eXBlIjoid2ViIiwic2NvcGVzIjpbIndlYl9yZWFkIiwid2ViX3dyaXRlIiwib3BzX3dyaXRlIl0sImp0aSI6IjE2MmZhMmE4MWJkZDQ2MWFhZTBlNWM5OGQxMWRiZDBjIiwiaWF0IjoxNzk3NzcyNjMyLCJleHAiOjE4MDAzNjQ2MzJ9.ia311JuigPzQuYJA5TWzF24vUv4M2nJYD7o1pj8CYoM"
+        }
+      },
+      "status": 200,
+      "result": {
+        "user": {
+          "email": "authtest@example.com",
+          "is_admin": false
+        },
+        "expires_in": 3600,
+        "scopes": [
+          "web_read",
+          "web_write",
+          "ops_write"
+        ]
+      }
+    },
+    {
+      "name": "logout",
+      "request": {
+        "method": "POST",
+        "path": "/api/v1/auth/logout",
+        "json": {
+          "refresh_token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJiNmJkOWY4Mi1mYjA5LTQ5OGQtYmRkMy0zZWQ3YjM0NDhiYjQiLCJ0eXBlIjoicmVmcmVzaCIsImNsaWVudF90eXBlIjoid2ViIiwic2NvcGVzIjpbIndlYl9yZWFkIiwid2ViX3dyaXRlIiwib3BzX3dyaXRlIl0sImp0aSI6IjE2MmZhMmE4MWJkZDQ2MWFhZTBlNWM5OGQxMWRiZDBjIiwiaWF0IjoxNzk3NzcyNjMyLCJleHAiOjE4MDAzNjQ2MzJ9.ia311JuigPzQuYJA5TWzF24vUv4M2nJYD7o1pj8CYoM"
+        }
+      },
+      "status": 401,
+      "result": {
+        "error": {
+          "code": "UNAUTHORIZED",
+          "message": "Not authenticated",
+          "request_id": "1cbe80a66aac4b36ac4f3460e143c71b"
+        },
+        "detail": "Not authenticated"
+      }
+    }
+  ]
+}

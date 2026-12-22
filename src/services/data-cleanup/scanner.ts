@@ -10,6 +10,8 @@
  */
 
 import type { OrphanRecord, ScanReport } from './types';
+import { isAttachmentStillReferenced } from '../../lib/attachment-reference';
+import { listCategoryParentIssues } from '../category-orphans';
 
 // ---------------------------------------------------------------------------
 // A 类：DB 引用断链（实体引用已删） — 与原版 scanner.py A 类对齐
@@ -211,26 +213,14 @@ async function scanAttachmentNoRef(db: D1Database): Promise<OrphanRecord[]> {
   const orphans: OrphanRecord[] = [];
   for (const row of rows.results) {
     // 判定是否仍被引用（对齐原版 _fileid_still_referenced：tx 的 attachments_json
-    // 两种空格变体 + category 图标的 icon_cloud_file_id；INSTR 避免 LIKE 模式复杂度限制）
-    const patNoSpace = `"cloudFileId":"${row.id}"`;
-    const patWithSpace = `"cloudFileId": "${row.id}"`;
-    // App 端（Flutter）attachments_json 用 fileName（sha 哈希）而非 cloudFileId，
-    // 格式：{"fileName":"sha_<sha256>.jpg"}，需同时检查
-    const shaPat = row.sha256 ? `sha_${row.sha256}.jpg` : null;
-    const txHit = await db.prepare(
-      `SELECT COUNT(*) as cnt FROM read_tx_projection
-       WHERE user_id = ? AND (INSTR(attachments_json, ?) > 0 OR INSTR(attachments_json, ?) > 0${shaPat ? ' OR INSTR(attachments_json, ?) > 0' : ''})`
-    ).bind(row.user_id, patNoSpace, patWithSpace, ...(shaPat ? [shaPat] : [])).first<{ cnt: number }>();
-
-    let stillReferenced = txHit && txHit.cnt > 0;
-    if (!stillReferenced) {
-      const catHit = await db.prepare(
-        `SELECT COUNT(*) as cnt FROM user_category_projection
-         WHERE user_id = ? AND icon_cloud_file_id = ?`
-      ).bind(row.user_id, row.id).first<{ cnt: number }>();
-      stillReferenced = catHit && catHit.cnt > 0;
-    }
-
+    // 按 cloudFileId 精确匹配 + category 图标；同 sha 冗余行的保护见 helper 注释）
+    const stillReferenced = await isAttachmentStillReferenced({
+      db,
+      fileId: row.id,
+      sha256: row.sha256,
+      scope: { userId: row.user_id },
+      checkCategoryIcon: true,
+    });
     if (stillReferenced) continue;
 
     orphans.push({
@@ -386,9 +376,84 @@ async function scanTxRefBrokenAttachment(db: D1Database): Promise<OrphanRecord[]
   return orphans;
 }
 
+/**
+ * B5 — 同 sha 多行且组内多个行被交易引用（去重上线前的历史脏数据）。
+ * 每个次行生成一条记录，cleaner 把引用迁移到保留行（最早被引用行）后删除。
+ * 组内零引用行归 B1（attachment_no_ref）处理，不在这里重复列出。
+ */
+async function scanAttachmentDupRef(db: D1Database): Promise<OrphanRecord[]> {
+  const groups = await db.prepare(
+    `SELECT ledger_id, sha256 FROM attachment_files
+     WHERE attachment_kind = 'transaction'
+     GROUP BY ledger_id, sha256 HAVING COUNT(*) > 1`
+  ).all<{ ledger_id: string; sha256: string }>();
+
+  const orphans: OrphanRecord[] = [];
+  for (const g of groups.results) {
+    const rows = await db.prepare(
+      `SELECT id, file_name, sha256, created_at FROM attachment_files
+       WHERE ledger_id = ? AND sha256 = ? AND attachment_kind = 'transaction'
+       ORDER BY created_at ASC, id ASC`
+    ).bind(g.ledger_id, g.sha256).all<{ id: string; file_name: string | null; sha256: string | null; created_at: string }>();
+
+    const referenced: Array<{ id: string; file_name: string | null }> = [];
+    for (const row of rows.results) {
+      const still = await isAttachmentStillReferenced({
+        db,
+        fileId: row.id,
+        sha256: row.sha256,
+        scope: { ledgerId: g.ledger_id },
+      });
+      if (still) referenced.push({ id: row.id, file_name: row.file_name });
+    }
+    if (referenced.length <= 1) continue; // 至多一个被引用行 → 其余走 B1
+
+    const keep = referenced[0];
+    for (const dup of referenced.slice(1)) {
+      orphans.push({
+        type: 'attachment_dup_ref' as const,
+        row_id: dup.id,
+        title: `附件重复引用 ${dup.file_name ?? dup.id.slice(0, 12)}`,
+        subtitle: `同 sha 多行:引用将迁移到 ${keep.id.slice(0, 8)}… 后删除本行`,
+        extra: { ledger_id: g.ledger_id, keep_id: keep.id },
+      });
+    }
+  }
+  return orphans;
+}
+
 // ---------------------------------------------------------------------------
 // scanAll — 与原版 scan_all() 对齐，聚合返回
 // ---------------------------------------------------------------------------
+
+/**
+ * A4b — 子分类的父分类已删除/缺失（对齐上游 1.10.x scan_categories_missing_parent）。
+ * can_clean = 父分类已确认删除且无交易/预算/下级分类引用。
+ */
+async function scanCategoriesMissingParent(db: D1Database): Promise<OrphanRecord[]> {
+  const issues = await listCategoryParentIssues(db);
+  return issues.map((issue) => {
+    const parentLabel = issue.parent_name || issue.parent_id;
+    let subtitle = parentLabel ? `找不到父分类「${parentLabel}」` : '未关联父分类';
+    if (issue.referenced) {
+      subtitle += ' · 仍有数据引用，请先迁移';
+    } else if (issue.parent_deleted) {
+      subtitle += ' · 已确认父分类删除';
+    } else {
+      subtitle += ' · 请核对父子关系';
+    }
+    return {
+      type: 'category_missing_parent' as const,
+      user_id: issue.user_id,
+      row_id: `${issue.user_id}:${issue.sync_id}`,
+      sync_id: issue.sync_id,
+      title: `子分类「${issue.name || issue.sync_id}」`,
+      subtitle,
+      can_clean: Boolean(issue.parent_deleted) && !issue.referenced,
+      extra: { source_change_id: issue.source_change_id },
+    };
+  });
+}
 
 export async function scanAll(db: D1Database, r2?: R2Bucket): Promise<ScanReport> {
   const dbOrphans: OrphanRecord[] = [];
@@ -402,6 +467,7 @@ export async function scanAll(db: D1Database, r2?: R2Bucket): Promise<ScanReport
     ...(await scanTxMissingFromAccount(db)),
     ...(await scanTxMissingToAccount(db)),
     ...(await scanBudgetMissingCategory(db)),
+    ...(await scanCategoriesMissingParent(db)),
   );
 
   // C 类：sync_changes 引用实体不存在
@@ -413,6 +479,7 @@ export async function scanAll(db: D1Database, r2?: R2Bucket): Promise<ScanReport
     ...(await scanAttachmentFileMissing(db, r2)),
     ...(await scanDiskFileNoRow(db, r2)),
     ...(await scanTxRefBrokenAttachment(db)),
+    ...(await scanAttachmentDupRef(db)),
   );
 
   let totalSizeBytes = 0;

@@ -21,9 +21,10 @@ type LiveProgress = {
 }
 
 type Props = {
+  focusedRun?: BackupRun | null
+  onCloseFocus?: () => void
   runs: BackupRun[]
   liveProgress: LiveProgress | null
-  liveLog: string[]
   onDownloadConfig: () => Promise<void>
   /** 点某个 run 的「准备恢复」按钮 — 触发 restore guide dialog。 */
   onRestoreRun?: (run: BackupRun) => void
@@ -60,14 +61,16 @@ function fmtDuration(start: string, end: string | null): string {
 }
 
 export function BackupRunsPanel({
+  focusedRun,
+  onCloseFocus,
   runs,
   liveProgress,
-  liveLog,
   onDownloadConfig,
   onRestoreRun,
 }: Props) {
   const t = useT()
-  const [detailRun, setDetailRun] = useState<BackupRun | null>(null)
+  const [openedRun, setDetailRun] = useState<BackupRun | null>(null)
+  const detailRun = focusedRun ?? openedRun
 
   return (
     <div className="space-y-4">
@@ -219,7 +222,11 @@ export function BackupRunsPanel({
 
       <Dialog
         open={detailRun !== null}
-        onOpenChange={(v) => !v && setDetailRun(null)}
+        onOpenChange={(open) => {
+          if (open) return
+          setDetailRun(null)
+          if (focusedRun) onCloseFocus?.()
+        }}
       >
         <DialogContent className="max-w-2xl">
           <DialogHeader>
@@ -317,13 +324,13 @@ export function BackupRunsPanel({
                 </div>
               ) : null}
 
-              {detailRun.log_text || liveLog.length > 0 ? (
+              {detailRun.log_text ? (
                 <div className="space-y-1">
                   <div className="text-muted-foreground">
                     {t('backup.runs.detail.log')}
                   </div>
                   <pre className="max-h-64 overflow-auto rounded bg-muted/40 p-2 font-mono text-[10px]">
-                    {detailRun.log_text}{liveLog.length > 0 ? '\n' + liveLog.join('\n') : ''}
+                    {detailRun.log_text}
                   </pre>
                 </div>
               ) : null}

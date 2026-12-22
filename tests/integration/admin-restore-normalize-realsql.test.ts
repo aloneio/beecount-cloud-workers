@@ -34,6 +34,7 @@ beforeEach(() => {
     id TEXT PRIMARY KEY, user_id TEXT, ledger_id TEXT, snapshot_json TEXT NOT NULL,
     note TEXT, created_at TEXT DEFAULT (datetime('now')) NOT NULL
   )`);
+  // read_budget_projection 已由 WRITE_PATH_TABLES 建好（还原会整体回写预算投影表）
   sqlite.prepare("INSERT INTO users (id, email, password_hash, is_admin) VALUES ('user-1', 'a@x.com', 'x', 1)").run();
   sqlite.prepare("INSERT INTO ledgers (id, user_id, external_id, name, currency) VALUES ('ledger-1', 'user-1', 'ledger-1', 'A', 'CNY')").run();
 

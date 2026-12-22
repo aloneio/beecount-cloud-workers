@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { serverLogger } from '../lib/logger';
+import { httpError } from '../lib/http-error';
 
 type Bindings = {
     DB: D1Database;
@@ -29,7 +30,7 @@ sysConfig.use('/*', async (c, next) => {
         .first<{ is_admin: number }>();
 
     if (!user || !user.is_admin) {
-        return c.json({ error: 'Admin required' }, 403);
+        return httpError(c, 403, 'Admin required');
     }
 
     await next();
@@ -103,14 +104,14 @@ sysConfig.post('/s3', async (c) => {
         };
         
         await db.prepare(
-            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime("now")) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
         ).bind('manage@sysConfig@upload', JSON.stringify(saveData)).run();
         
         serverLogger.info('app', '[S3] Config created successfully:', newConfig.id);
         return c.json(newConfig);
     } catch (error: any) {
         serverLogger.error('app', '[S3] Failed to create config:', error);
-        return c.json({ error: 'Failed to create configuration: ' + (error?.message || 'Unknown error') }, 500);
+        return httpError(c, 500, `Failed to create configuration: ${error?.message || 'Unknown error'}`);
     }
 });
 
@@ -126,7 +127,7 @@ sysConfig.put('/s3/:id', async (c) => {
         const index = s3Channels.findIndex((c: any) => c.id === id);
         
         if (index === -1) {
-            return c.json({ error: 'Config not found' }, 404);
+            return httpError(c, 404, 'Config not found');
         }
         
         s3Channels[index] = {
@@ -143,7 +144,7 @@ sysConfig.put('/s3/:id', async (c) => {
         };
         
         await db.prepare(
-            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime("now")) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
         ).bind('manage@sysConfig@upload', JSON.stringify({
             s3: {
                 channels: s3Channels,
@@ -154,7 +155,7 @@ sysConfig.put('/s3/:id', async (c) => {
         return c.json(s3Channels[index]);
     } catch (error) {
         serverLogger.error('app', 'Failed to update S3 config:', error);
-        return c.json({ error: 'Failed to update configuration' }, 500);
+        return httpError(c, 500, 'Failed to update configuration');
     }
 });
 
@@ -169,13 +170,13 @@ sysConfig.post('/s3/:id/toggle', async (c) => {
         const index = s3Channels.findIndex((c: any) => c.id === id);
         
         if (index === -1) {
-            return c.json({ error: 'Config not found' }, 404);
+            return httpError(c, 404, 'Config not found');
         }
         
         s3Channels[index].enabled = !s3Channels[index].enabled;
         
         await db.prepare(
-            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime("now")) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
         ).bind('manage@sysConfig@upload', JSON.stringify({
             s3: {
                 channels: s3Channels,
@@ -186,7 +187,7 @@ sysConfig.post('/s3/:id/toggle', async (c) => {
         return c.json(s3Channels[index]);
     } catch (error) {
         serverLogger.error('app', 'Failed to toggle S3 config:', error);
-        return c.json({ error: 'Failed to toggle configuration' }, 500);
+        return httpError(c, 500, 'Failed to toggle configuration');
     }
 });
 
@@ -201,7 +202,7 @@ sysConfig.delete('/s3/:id', async (c) => {
         s3Channels = s3Channels.filter((c: any) => c.id !== id);
         
         await db.prepare(
-            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime("now")) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
         ).bind('manage@sysConfig@upload', JSON.stringify({
             s3: {
                 channels: s3Channels,
@@ -212,7 +213,7 @@ sysConfig.delete('/s3/:id', async (c) => {
         return c.json({ success: true });
     } catch (error) {
         serverLogger.error('app', 'Failed to delete S3 config:', error);
-        return c.json({ error: 'Failed to delete configuration' }, 500);
+        return httpError(c, 500, 'Failed to delete configuration');
     }
 });
 
@@ -233,13 +234,13 @@ sysConfig.post('/upload', async (c) => {
     try {
         // 保存到数据库
         await db.prepare(
-            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime("now")) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+            'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
         ).bind('manage@sysConfig@upload', JSON.stringify(body)).run();
         
         return c.json(body);
     } catch (error) {
         serverLogger.error('app', 'Failed to save upload config:', error);
-        return c.json({ error: 'Failed to save configuration' }, 500);
+        return httpError(c, 500, 'Failed to save configuration');
     }
 });
 

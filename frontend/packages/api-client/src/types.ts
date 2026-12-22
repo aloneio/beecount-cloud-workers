@@ -230,6 +230,8 @@ export type ReadTransaction = {
   last_edited_by_avatar_version?: number | null
 }
 
+export type CreditBillingDayRule = 'next_cycle' | 'current_cycle'
+
 export type ReadAccount = {
   id: string
   name: string
@@ -249,6 +251,8 @@ export type ReadAccount = {
   billing_day?: number | null
   /** 还款日(1-31),仅 credit_card。 */
   payment_due_day?: number | null
+  /** 账单日当天消费归属偏好('next_cycle' | 'current_cycle' | null)。未同步/未设置时 Web 默认回退 'next_cycle'(计入下期)。 */
+  billing_day_rule?: CreditBillingDayRule | null
   /** 开户行,bank_card / credit_card 元信息。 */
   bank_name?: string | null
   /** 卡号后四位,bank_card / credit_card。 */
@@ -383,10 +387,21 @@ export type WorkspaceAnalyticsSeriesItem = {
   balance: number
 }
 
-export type WorkspaceAnalyticsCategoryRank = {
+export type WorkspaceAnalyticsSubCategoryRank = {
+  category_id?: string | null
   category_name: string
   total: number
   tx_count: number
+}
+
+export type WorkspaceAnalyticsCategoryRank = {
+  category_id?: string | null
+  category_name: string
+  total: number
+  tx_count: number
+  direct_total?: number
+  direct_tx_count?: number
+  sub_categories?: WorkspaceAnalyticsSubCategoryRank[]
 }
 
 export type WorkspaceAnalyticsAnomalyAttribution = {
@@ -501,6 +516,7 @@ export type DataCleanupOrphanType =
   | 'tx_missing_from_account'
   | 'tx_missing_to_account'
   | 'budget_missing_category'
+  | 'category_missing_parent'
   | 'sync_change_missing_entity'
   | 'attachment_no_ref'
   | 'attachment_file_missing'
@@ -516,6 +532,7 @@ export type DataCleanupRecord = {
   sync_id?: string | null
   file_path?: string | null
   size_bytes?: number | null
+  can_clean?: boolean
   extra?: Record<string, unknown> | null
 }
 
@@ -648,6 +665,7 @@ export type AccountPayload = {
   credit_limit?: number | null
   billing_day?: number | null
   payment_due_day?: number | null
+  billing_day_rule?: CreditBillingDayRule | null
   bank_name?: string | null
   card_last_four?: string | null
   /** 账户隐藏(issue #240)。create 缺省 false;update 不传 = 不改(服务端
@@ -749,6 +767,7 @@ export type SharedAccountItem = {
   credit_limit: number | null
   billing_day: number | null
   payment_due_day: number | null
+  billing_day_rule?: CreditBillingDayRule | null
   bank_name: string | null
   card_last_four: string | null
 }

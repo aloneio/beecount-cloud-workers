@@ -1,4 +1,4 @@
-import type { AttachmentRef } from '@beecount/api-client'
+import type { AttachmentRef, CreditBillingDayRule } from '@beecount/api-client'
 
 export type TxForm = {
   editingId: string | null
@@ -11,6 +11,7 @@ export type TxForm = {
   transfer_to_amount: string
   happened_at: string
   note: string
+  category_id?: string
   category_name: string
   category_kind: 'expense' | 'income' | 'transfer'
   account_name: string
@@ -37,6 +38,7 @@ export type AccountForm = {
   account_type: string
   currency: string
   initial_balance: string
+  credit_balance_state: 'debt' | 'overpayment'
   /** 备注,所有类型可填。 */
   note: string
   /** 信用额度,仅 credit_card 类型有意义。空字符串 = 未填。 */
@@ -45,6 +47,8 @@ export type AccountForm = {
   billing_day: string
   /** 还款日(1-31),仅 credit_card。 */
   payment_due_day: string
+  /** 账单日当天消费归属('next_cycle' | 'current_cycle'),仅 credit_card。默认 'next_cycle'。 */
+  billing_day_rule: CreditBillingDayRule
   /** 开户行,bank_card / credit_card 元信息。 */
   bank_name: string
   /** 卡号后四位,bank_card / credit_card 元信息。 */
@@ -106,6 +110,7 @@ export const txDefaults = (): TxForm => ({
   transfer_to_amount: '',
   happened_at: new Date().toISOString(),
   note: '',
+  category_id: '',
   category_name: '',
   category_kind: 'expense',
   account_name: '',
@@ -126,10 +131,12 @@ export const accountDefaults = (): AccountForm => ({
   account_type: 'cash',
   currency: 'CNY',
   initial_balance: '0',
+  credit_balance_state: 'debt',
   note: '',
   credit_limit: '',
   billing_day: '',
   payment_due_day: '',
+  billing_day_rule: 'next_cycle',
   bank_name: '',
   card_last_four: '',
   hidden: false,

@@ -24,6 +24,7 @@ import { randomUUID } from 'crypto';
 import { uploadToStorage, downloadFromStorage, deleteFromStorage } from '../lib/storage-adapter';
 import { sweepDuplicateAttachments } from '../lib/attachment-dedup';
 import { detectSafeImageMime } from '../lib/image-mime';
+import { httpError } from '../lib/http-error';
 
 // 附件统一以 attachments/{ledgerExternalId}/{fileId}_{fileName} 为 key
 // （storage-adapter 内部会自动加 beecount/ 前缀，key 本身不含该前缀）
@@ -83,17 +84,17 @@ const handleUpload = async (c: any) => {
         serverLogger.info('src.routers.attachments', '[ATTACHMENT] Ledger ID:', ledgerExternalId);
 
         if (!file) {
-            return c.json({ error: 'No file provided' }, 400);
+            return httpError(c, 400, 'Attachment file is empty');
         }
 
         // 文件大小限制（与原版对齐，默认 50MB）
         const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
         if (file.size > MAX_UPLOAD_BYTES) {
-            return c.json({ error: `File too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024}MB)` }, 413);
+            return httpError(c, 413, `File too large (max ${MAX_UPLOAD_BYTES / 1024 / 1024}MB)`);
         }
 
         if (!ledgerExternalId) {
-            return c.json({ error: 'ledger_id is required' }, 400);
+            return httpError(c, 400, 'ledger_id is required');
         }
 
         let ledger = await db
@@ -110,7 +111,7 @@ const handleUpload = async (c: any) => {
         }
 
         if (!ledger) {
-            return c.json({ error: 'Ledger not found' }, 404);
+            return httpError(c, 404, 'Ledger not found');
         }
 
         const fileBuffer = await file.arrayBuffer();
@@ -153,7 +154,7 @@ const handleUpload = async (c: any) => {
             const uploadResult = await uploadToStorage(db, c.env, storageKey, new Uint8Array(fileBuffer), mimeType);
             if (!uploadResult.ok) {
                 serverLogger.error('src.routers.attachments', '[ATTACHMENT] Upload failed: no available storage', { storageKey });
-                return c.json({ error: 'Failed to upload attachment (no available storage)' }, 503);
+                return httpError(c, 503, 'Failed to upload attachment (no available storage)');
             }
             serverLogger.info('src.routers.attachments', '[ATTACHMENT] Upload ok:', storageKey);
 
@@ -200,7 +201,7 @@ const handleUpload = async (c: any) => {
         return c.json(response);
     } catch (error) {
         serverLogger.error('src.routers.attachments', '[ATTACHMENT] Upload error:', error);
-        return c.json({ error: 'Failed to upload attachment' }, 500);
+        return httpError(c, 500, 'Failed to upload attachment');
     }
 };
 
@@ -220,7 +221,7 @@ attachmentsRouter.post('/batch-exists', async (c) => {
         const sha256List = body.sha256_list as string[];
 
         if (!ledgerExternalId || !sha256List || !Array.isArray(sha256List)) {
-            return c.json({ error: 'Invalid request' }, 400);
+            return httpError(c, 400, 'Invalid request');
         }
 
         let ledger = await db
@@ -246,42 +247,41 @@ attachmentsRouter.post('/batch-exists', async (c) => {
             const sha256 = rawSha256.trim().toLowerCase();
             const existing = await db
                 .prepare(
-                    `SELECT id, file_name, mime_type, size_bytes, created_at 
-                     FROM attachment_files 
+                    `SELECT id, file_name, mime_type, size_bytes, created_at
+                     FROM attachment_files
                      WHERE sha256 = ? AND ledger_id = ? AND attachment_kind = 'transaction'`
                 )
                 .bind(sha256, ledger.id)
-                .first<{ id: string; file_name: string; mime_type: string; size_bytes: number; created_at: string }>();
+                .first<{ id: string; file_name: string; mime_type: string | null; size_bytes: number; created_at: string }>();
 
             if (existing) {
                 results.push({
                     sha256,
                     exists: true,
                     file_id: existing.id,
-                    file_name: existing.file_name,
-                    mime_type: existing.mime_type,
                     size: existing.size_bytes,
-                    created_at: existing.created_at
+                    mime_type: existing.mime_type,
                 });
             } else {
                 results.push({
                     sha256,
-                    exists: false
+                    exists: false,
+                    file_id: null,
+                    size: null,
+                    mime_type: null,
                 });
             }
         }
 
-        return c.json({ exists: results });
+        // 对齐上游信封：{items:[...]}（前端 api-client 的 AttachmentBatchExistsResponse 亦为 items）
+        return c.json({ items: results });
     } catch (error) {
         serverLogger.error('src.routers.attachments', '[ATTACHMENT] Batch exists error:', error);
-        return c.json({ error: 'Failed to check attachments' }, 500);
+        return httpError(c, 500, 'Failed to check attachments');
     }
 });
 
 // POST /attachments - Web 端上传附件
-attachmentsRouter.post('/', async (c) => {
-    return handleUpload(c);
-});
 
 // GET /attachments/:id - 下载附件
 attachmentsRouter.get('/:id', async (c) => {
@@ -293,7 +293,7 @@ attachmentsRouter.get('/:id', async (c) => {
     const { isRateLimitedDistributed } = await import('../lib/rate-limit');
     const clientIp = c.req.header('CF-Connecting-IP') || c.req.header('x-real-ip') || 'unknown';
     if (await isRateLimitedDistributed(c.env.BEECOUNT_DO, 'attachment-download', clientIp, 60, 60)) {
-        return c.json({ error: 'Rate limit exceeded' }, 429);
+        return httpError(c, 429, 'Rate limit exceeded');
     }
 
     const row = await db
@@ -317,7 +317,7 @@ attachmentsRouter.get('/:id', async (c) => {
         }>();
 
     if (!row) {
-        return c.json({ error: 'Attachment not found' }, 404);
+        return httpError(c, 404, 'Attachment not found');
     }
 
     // 先尝试 R2（附件存储在 R2 bucket）
@@ -373,34 +373,78 @@ attachmentsRouter.get('/:id', async (c) => {
     });
 });
 
-// DELETE /attachments/:id - 删除附件
-attachmentsRouter.delete('/:id', async (c) => {
+// GET /attachments/:id/thumbnail - 缩略图（对齐上游 #129 attachment_thumbnail）
+// 平台适配：上游用 Pillow 生成 640×640 JPEG 并落盘缓存；Workers 无 Pillow/本地盘，
+// 这里复用下载权限校验后直接返回原图字节（图片可预览即功能等价），非图片返回 415。
+attachmentsRouter.get('/:id/thumbnail', async (c) => {
     const userId = c.get('userId');
     const db = c.env.DB;
     const fileId = c.req.param('id');
 
     const row = await db
         .prepare(
-            `SELECT a.id, a.storage_path, a.ledger_id FROM attachment_files a
+            `SELECT a.id, a.mime_type, a.file_name FROM attachment_files a
              JOIN ledgers l ON a.ledger_id = l.id
-             WHERE a.id = ? AND l.user_id = ?`
+             WHERE a.id = ? AND (a.user_id = ? OR l.user_id = ?)`
         )
-        .bind(fileId, userId)
-        .first<{ id: string; storage_path: string; ledger_id: string }>();
+        .bind(fileId, userId, userId)
+        .first<{ id: string; mime_type: string | null; file_name: string | null }>();
 
     if (!row) {
-        return c.json({ error: 'Attachment not found' }, 404);
+        return httpError(c, 404, 'Attachment not found');
     }
 
-    // 从 R2 + 所有备份远端删除
-    await deleteFromStorage(db, c.env, stripBeecountPrefix(row.storage_path));
+    const mime = (row.mime_type || '').toLowerCase();
+    const isImage = /^image\/(jpeg|jpg|png|webp|gif)$/.test(mime) ||
+        ['jpeg', 'jpg', 'png', 'webp', 'gif'].includes((row.file_name || '').split('.').pop()?.toLowerCase() || '');
+    if (!isImage) {
+        return httpError(c, 415, 'Attachment format cannot be previewed');
+    }
 
-    await db.prepare('DELETE FROM attachment_files WHERE id = ?').bind(fileId).run();
+    // 复用下载路径取原图字节（R2 优先，回退备份远端）
+    let bytes: Uint8Array | null = null;
+    if (c.env.R2) {
+        const stored = await db.prepare('SELECT storage_path, ledger_id FROM attachment_files WHERE id = ?')
+            .bind(fileId).first<{ storage_path: string; ledger_id: string }>();
+        const ledger = stored ? await db.prepare('SELECT external_id FROM ledgers WHERE id = ?')
+            .bind(stored.ledger_id).first<{ external_id: string }>() : null;
+        if (stored && ledger) {
+            const stripped = stripBeecountPrefix(stored.storage_path);
+            const possiblePaths = [
+                stored.storage_path,
+                stored.storage_path.replace(/^beecount\//, ''),
+                stripped,
+                `beecount/attachments/${ledger.external_id}/${fileId}_${row.file_name}`,
+                `attachments/${ledger.external_id}/${fileId}_${row.file_name}`,
+            ];
+            for (const key of possiblePaths) {
+                if (!key) continue;
+                const obj = await c.env.R2.get(key);
+                if (obj) { bytes = new Uint8Array(await obj.arrayBuffer()); break; }
+            }
+        }
+    }
+    if (!bytes) {
+        const storedPath = await db.prepare('SELECT storage_path FROM attachment_files WHERE id = ?')
+            .bind(fileId).first<{ storage_path: string }>();
+        if (storedPath?.storage_path) {
+            const data = await downloadFromStorage(db, c.env, stripBeecountPrefix(storedPath.storage_path));
+            bytes = data ?? null;
+        }
+    }
+    if (!bytes || bytes.length === 0) {
+        return httpError(c, 404, 'Attachment file missing');
+    }
 
-    // 对齐原版：附件删除不写 sync_changes（App 不识别 attachment 实体类型）
-
-    return c.json({ success: true });
+    return new Response(bytes.slice().buffer as ArrayBuffer, {
+        headers: {
+            'Content-Type': mime || 'image/jpeg',
+            'Cache-Control': 'private, no-store',
+        },
+    });
 });
+
+// DELETE /attachments/:id - 删除附件
 
 // POST /attachments/exists - 批量检查附件是否存在
 const AttachmentExistsRequestSchema = z.object({
@@ -410,41 +454,6 @@ const AttachmentExistsRequestSchema = z.object({
     })),
 });
 
-attachmentsRouter.post('/exists', zValidator('json', AttachmentExistsRequestSchema), async (c) => {
-    const userId = c.get('userId');
-    const db = c.env.DB;
-    const req = c.req.valid('json');
-
-    const results: Array<{
-        sha256: string;
-        exists: boolean;
-        file_id: string | null;
-        size: number | null;
-        mime_type: string | null;
-    }> = [];
-
-    for (const check of req.checks) {
-        const row = await db
-            .prepare(
-                `SELECT a.id, a.size_bytes, a.mime_type
-                 FROM attachment_files a
-                 JOIN ledgers l ON a.ledger_id = l.id
-                 WHERE a.sha256 = ? AND l.external_id = ? AND l.user_id = ?`
-            )
-            .bind(check.sha256, check.ledger_id, userId)
-            .first<{ id: string; size_bytes: number; mime_type: string | null }>();
-
-        results.push({
-            sha256: check.sha256,
-            exists: !!row,
-            file_id: row?.id ?? null,
-            size: row?.size_bytes ?? null,
-            mime_type: row?.mime_type ?? null,
-        });
-    }
-
-    return c.json(results);
-});
 
 // POST /attachments/category-icons/upload - 分类图标上传（user-global，无 ledger_id）
 attachmentsRouter.post('/category-icons/upload', async (c) => {
@@ -456,19 +465,19 @@ attachmentsRouter.post('/category-icons/upload', async (c) => {
         const file = formData.get('file') as File | null;
 
         if (!file) {
-            return c.json({ error: 'No file provided' }, 400);
+            return httpError(c, 400, 'Attachment file is empty');
         }
 
         const MAX_ICON_BYTES = 5 * 1024 * 1024;
         if (file.size > MAX_ICON_BYTES) {
-            return c.json({ error: 'Icon too large (max 5MB)' }, 413);
+            return httpError(c, 413, 'Icon too large (max 5MB)');
         }
 
         const fileBuffer = await file.arrayBuffer();
         const fileBytes = new Uint8Array(fileBuffer);
         const effectiveMimeType = detectSafeImageMime(fileBytes);
         if (!effectiveMimeType) {
-            return c.json({ error: 'Icon format invalid: expected JPEG, PNG, WebP or GIF' }, 400);
+            return httpError(c, 400, 'Icon format invalid: expected JPEG, PNG, WebP or GIF');
         }
         const hashBuffer = await crypto.subtle.digest('SHA-256', fileBuffer);
         const sha256Hash = Array.from(new Uint8Array(hashBuffer))
@@ -499,7 +508,7 @@ attachmentsRouter.post('/category-icons/upload', async (c) => {
         const uploadResult = await uploadToStorage(db, c.env, r2Key, fileBytes, effectiveMimeType);
         if (!uploadResult.ok) {
             serverLogger.error('src.routers.attachments', '[ATTACH] Category icon upload failed: no available storage');
-            return c.json({ error: 'Upload failed: no available storage' }, 503);
+            return httpError(c, 503, 'Upload failed: no available storage');
         }
 
         const now = new Date().toISOString();
@@ -525,7 +534,7 @@ attachmentsRouter.post('/category-icons/upload', async (c) => {
         return c.json(result);
     } catch (error) {
         serverLogger.error('src.routers.attachments', '[ATTACHMENT] Category icon upload error:', error);
-        return c.json({ error: `Upload failed: ${(error as Error).message}` }, 500);
+        return httpError(c, 500, `Upload failed: ${(error as Error).message}`);
     }
 });
 

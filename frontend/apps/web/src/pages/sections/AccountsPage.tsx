@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import {
@@ -46,17 +46,25 @@ import {
   computeCurrencySummary,
   computeTypeGroups,
   effectiveRateToBase,
+  formatAmountInput,
   mergeGroupsToBase,
+  normalizeBillingDayRule,
   resolveCurrencyFields,
   splitByCurrency,
   type AccountForm,
+  type CreditCardStatement,
   type CurrencyBucket,
 } from '@beecount/web-features'
 
 import { NetWorthTrend } from '../../components/dashboard/NetWorthTrend'
 import { ASSET_VIEW_KEY, type AssetView } from '../../lib/assetViewPrefs'
+import { loadCreditCardStatementsBatch } from '../../lib/creditStatementLoader'
 import { routePath } from '../../state/router'
-import { dispatchOpenDetailAccount } from '../../lib/txDialogEvents'
+import {
+  dispatchOpenDetailAccount,
+  onOpenEditAccount,
+  type AccountEditFocusField,
+} from '../../lib/txDialogEvents'
 import { useAuth } from '../../context/AuthContext'
 import { useLedgers } from '../../context/LedgersContext'
 import { usePageCache } from '../../context/PageDataCacheContext'
@@ -64,6 +72,7 @@ import { useSyncRefresh } from '../../context/SyncSocketContext'
 import { localizeError } from '../../i18n/errors'
 import { useLedgerWrite } from '../../app/useLedgerWrite'
 
+const VALUATION_ACCOUNT_TYPES = new Set(['real_estate', 'vehicle', 'investment', 'insurance', 'social_fund', 'loan'])
 const ACCOUNT_DETAIL_PAGE_SIZE = 20
 const BALANCE_SETTLEMENT_CATEGORY_NAME = '平账'
 
@@ -73,6 +82,7 @@ type BalanceAdjustmentDraft = {
   current: number
   difference: number | null
   step: 'input' | 'choice'
+  overpayment: boolean
 }
 
 // 资产汇总卡内「构成 / 走势」tab 的设备级持久化(key/类型见 assetViewPrefs)。
@@ -110,7 +120,16 @@ export function AccountsPage() {
   // 看 tx_count 决定是否提示用户(对齐 mobile account_edit_page._delete)。
   const [rows, setRows] = usePageCache<WorkspaceAccount[]>('accounts:rows', [])
   const [tags, setTags] = usePageCache<WorkspaceTag[]>('accounts:tags', [])
+  const [creditStatements, setCreditStatements] = usePageCache<Record<string, CreditCardStatement>>(
+    'accounts:creditStatements',
+    {},
+  )
+  const statementReqSeq = useRef(0)
   const [form, setForm] = useState<AccountForm>(accountDefaults())
+  const [externalEditTrigger, setExternalEditTrigger] = useState<{
+    seq: number
+    focusField?: AccountEditFocusField
+  } | null>(null)
   // 删除前的待确认账户。null = 无 pending。WorkspaceAccount 带 tx_count 字段,
   // confirm dialog 直接读它,不再发额外请求。
   const [pendingDelete, setPendingDelete] = useState<WorkspaceAccount | null>(null)
@@ -179,6 +198,16 @@ export function AccountsPage() {
       setTags(tagRows)
       setNetWorthHistory(history)
 
+      // 信用卡本期账单在后台异步派生，不阻塞账户列表首屏渲染（SWR 缓存兜底）。
+      const seq = ++statementReqSeq.current
+      void loadCreditCardStatementsBatch(token, accountRows)
+        .then((nextStatements) => {
+          if (statementReqSeq.current === seq) {
+            setCreditStatements(nextStatements)
+          }
+        })
+        .catch(() => undefined)
+
       // 只有"主币种存在 + 账户涉及 ≥2 种币种"才需要折算卡。其余情况清空缓存,
       // 让卡不渲染。汇率请求任一失败置 null,不影响账户列表正常展示。
       const distinct = new Set<string>()
@@ -210,6 +239,55 @@ export function AccountsPage() {
     void refresh()
   })
 
+  const populateEditForm = useCallback(
+    (row: ReadAccount) => {
+      const latest = rows.find((a) => a.id === row.id)
+      const effectiveBalance = latest?.balance ?? (row as WorkspaceAccount).balance ?? row.initial_balance ?? 0
+      setForm({
+        editingId: row.id,
+        editingOwnerUserId: row.created_by_user_id || '',
+        name: row.name,
+        account_type: row.account_type || '',
+        currency: row.currency || '',
+        // 按币种精度格式化(issue #165):服务端 balance 若带浮点尾差
+        // (如 -7.275957614183426e-12),String() 直出会在「当前余额」输入框
+        // 显示科学计数法;formatAmountInput 定长小数并归一负零。纯数字字符串
+        // 不带千分位,onSave 的 Number() 解析与校验不受影响;
+        // 信用卡取绝对值的分支保持不变。
+        initial_balance: formatAmountInput(
+          row.account_type === 'credit_card' ? Math.abs(effectiveBalance) : effectiveBalance,
+          row.currency,
+        ),
+        credit_balance_state: effectiveBalance > 0 ? 'overpayment' : 'debt',
+        note: row.note ?? '',
+        credit_limit:
+          row.credit_limit !== null && row.credit_limit !== undefined
+            ? String(row.credit_limit)
+            : '',
+        billing_day:
+          row.billing_day !== null && row.billing_day !== undefined
+            ? String(row.billing_day)
+            : '',
+        payment_due_day:
+          row.payment_due_day !== null && row.payment_due_day !== undefined
+            ? String(row.payment_due_day)
+            : '',
+        billing_day_rule: normalizeBillingDayRule(row.billing_day_rule),
+        bank_name: row.bank_name ?? '',
+        card_last_four: row.card_last_four ?? '',
+        hidden: row.hidden ?? false,
+      })
+    },
+    [rows],
+  )
+
+  useEffect(() => {
+    return onOpenEditAccount((target, focusField) => {
+      populateEditForm(target)
+      setExternalEditTrigger((prev) => ({ seq: (prev?.seq ?? 0) + 1, focusField }))
+    })
+  }, [populateEditForm])
+
   const onSave = async (): Promise<boolean> => {
     if (!activeLedgerId) {
       toast.error(t('shell.selectLedgerFirst'), t('notice.error'))
@@ -231,7 +309,7 @@ export function AccountsPage() {
       return false
     }
     const initialBalanceNum = Number(form.initial_balance || 0)
-    if (!Number.isFinite(initialBalanceNum)) {
+    if (!Number.isFinite(initialBalanceNum) || (form.account_type === 'credit_card' && initialBalanceNum < 0)) {
       toast.error(t('accounts.error.balanceInvalid'), t('notice.error'))
       return false
     }
@@ -239,25 +317,30 @@ export function AccountsPage() {
     // 走 onFormChange 切换类型时已经清空,这里再 guard 一次。
     const billingDayNum =
       form.account_type === 'credit_card' && form.billing_day.trim()
-        ? Math.round(Number(form.billing_day))
+        ? Number(form.billing_day)
         : null
-    if (billingDayNum !== null && (!Number.isFinite(billingDayNum) || billingDayNum < 1 || billingDayNum > 31)) {
+    if (billingDayNum !== null && (!Number.isInteger(billingDayNum) || billingDayNum < 1 || billingDayNum > 31)) {
       toast.error(t('accounts.error.billingDayInvalid'), t('notice.error'))
       return false
     }
     const paymentDueDayNum =
       form.account_type === 'credit_card' && form.payment_due_day.trim()
-        ? Math.round(Number(form.payment_due_day))
+        ? Number(form.payment_due_day)
         : null
-    if (paymentDueDayNum !== null && (!Number.isFinite(paymentDueDayNum) || paymentDueDayNum < 1 || paymentDueDayNum > 31)) {
+    if (paymentDueDayNum !== null && (!Number.isInteger(paymentDueDayNum) || paymentDueDayNum < 1 || paymentDueDayNum > 31)) {
       toast.error(t('accounts.error.paymentDueDayInvalid'), t('notice.error'))
       return false
     }
     const creditLimitRaw = form.credit_limit.trim()
     const creditLimitNum =
       form.account_type === 'credit_card' && creditLimitRaw ? Number(creditLimitRaw) : null
-    if (creditLimitNum !== null && (!Number.isFinite(creditLimitNum) || creditLimitNum < 0)) {
+    if (creditLimitNum !== null && (!Number.isFinite(creditLimitNum) || creditLimitNum <= 0)) {
       toast.error(t('accounts.error.creditLimitInvalid'), t('notice.error'))
+      return false
+    }
+    const editing = rows.find((row) => row.id === form.editingId)
+    if (editing && (editing.tx_count ?? 0) > 0 && editing.currency !== form.currency) {
+      toast.error(t('accounts.error.currencyLocked'), t('notice.error'))
       return false
     }
     try {
@@ -267,13 +350,14 @@ export function AccountsPage() {
         name: trimmedName,
         account_type: form.account_type || null,
         currency: form.currency || null,
-        initial_balance: initialBalanceNum,
+        ...(!form.editingId || VALUATION_ACCOUNT_TYPES.has(form.account_type) ? { initial_balance: form.account_type === 'credit_card' && form.credit_balance_state === 'debt' ? -initialBalanceNum : initialBalanceNum } : {}),
         // 扩展字段:non-credit_card 类型显式传 null 清空 server 上残留的值;
         // bank_card / credit_card 才有 bank_name / card_last_four。
         note: form.note.trim() || null,
         credit_limit: isCreditCard ? creditLimitNum : null,
         billing_day: isCreditCard ? billingDayNum : null,
         payment_due_day: isCreditCard ? paymentDueDayNum : null,
+        billing_day_rule: isCreditCard && billingDayNum !== null ? form.billing_day_rule : null,
         bank_name: isBankOrCredit ? form.bank_name.trim() || null : null,
         card_last_four: isBankOrCredit ? form.card_last_four.trim() || null : null,
         // 账户隐藏(issue #240):新建默认 false;编辑时带当前切换状态。
@@ -327,7 +411,8 @@ export function AccountsPage() {
     const current = workspaceRow.balance ?? workspaceRow.initial_balance ?? 0
     setBalanceAdjustment({
       row: workspaceRow,
-      target: current.toFixed(2),
+      target: (row.account_type === 'credit_card' ? Math.abs(current) : current).toFixed(2),
+      overpayment: current > 0,
       current,
       difference: null,
       step: 'input',
@@ -336,8 +421,10 @@ export function AccountsPage() {
 
   const continueBalanceAdjustment = () => {
     if (!balanceAdjustment) return
-    const target = Number(balanceAdjustment.target.trim())
-    if (!Number.isFinite(target)) {
+    const entered = Number(balanceAdjustment.target.trim())
+    const target = balanceAdjustment.row.account_type === 'credit_card'
+      ? (balanceAdjustment.overpayment ? entered : -entered) : entered
+    if (!Number.isFinite(target) || (balanceAdjustment.row.account_type === 'credit_card' && entered < 0)) {
       toast.error(t('accounts.error.balanceInvalid'), t('notice.error'))
       return
     }
@@ -352,7 +439,9 @@ export function AccountsPage() {
 
   const commitBalanceAdjustment = async (createAdjustment: boolean) => {
     if (!balanceAdjustment || balanceAdjustment.difference === null || !activeLedgerId) return
-    const target = Number(balanceAdjustment.target.trim())
+    const entered = Number(balanceAdjustment.target.trim())
+    const target = balanceAdjustment.row.account_type === 'credit_card'
+      ? (balanceAdjustment.overpayment ? entered : -entered) : entered
     try {
       // 余额可能在打开弹窗后被其它设备改过；提交前重新取快照，保证差额和
       // 基线计算使用同一份最新数据，而不是依赖弹窗打开时的旧值。
@@ -553,12 +642,12 @@ export function AccountsPage() {
           <CardContent className="space-y-3 p-5">
             <div className="min-w-0 space-y-1">
               <p className="text-xs text-muted-foreground">
-                {converted.rateDate
+                {!converted.singleCurrency
                   ? t('accounts.converted.netWorth', { currency: converted.base })
                   : t('accounts.netWorth')}
               </p>
               <div className="flex items-baseline gap-1">
-                {converted.rateDate ? (
+                {!converted.singleCurrency ? (
                   <span className="font-mono text-sm text-muted-foreground">≈</span>
                 ) : null}
                 <Amount
@@ -580,7 +669,7 @@ export function AccountsPage() {
                   {t('accounts.assets')}
                 </div>
                 <div className="mt-0.5 flex items-baseline gap-1">
-                  {converted.rateDate ? (
+                  {!converted.singleCurrency ? (
                     <span className="font-mono text-xs text-muted-foreground">≈</span>
                   ) : null}
                   <Amount
@@ -598,7 +687,7 @@ export function AccountsPage() {
                   {t('accounts.liabilities')}
                 </div>
                 <div className="mt-0.5 flex items-baseline gap-1">
-                  {converted.rateDate ? (
+                  {!converted.singleCurrency ? (
                     <span className="font-mono text-xs text-muted-foreground">≈</span>
                   ) : null}
                   <Amount
@@ -642,19 +731,19 @@ export function AccountsPage() {
                   currency={converted.base}
                   showCurrency
                   embedded
-                  approx={Boolean(converted.rateDate)}
+                  approx={!converted.singleCurrency}
                 />
               ) : null}
             </div>
 
             {/* 脚注 + 详情:仅多币种折算态出现(单币种 rateDate 为空,
                 既无汇率脚注也无分币种明细可看)。 */}
-            {converted.rateDate ? (
+            {!converted.singleCurrency ? (
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 pt-1">
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                  <span className="text-[11px] text-muted-foreground">
+                  {converted.rateDate ? <span className="text-[11px] text-muted-foreground">
                     {t('accounts.converted.footnote', { date: converted.rateDate })}
-                  </span>
+                  </span> : null}
                   {converted.missing.length > 0 ? (
                     <span className="text-[11px] text-amber-600 dark:text-amber-500">
                       {t('accounts.converted.missing', {
@@ -676,32 +765,12 @@ export function AccountsPage() {
         rows={rows}
         canManage
         hideCurrencyCards
+        creditStatements={creditStatements}
+        externalEditTrigger={externalEditTrigger}
         onFormChange={setForm}
         onSave={onSave}
         onReset={() => setForm(accountDefaults())}
-        onEdit={(row) => {
-          setForm({
-            editingId: row.id,
-            editingOwnerUserId: row.created_by_user_id || '',
-            name: row.name,
-            account_type: row.account_type || '',
-            currency: row.currency || '',
-            initial_balance: String(row.initial_balance ?? 0),
-            note: row.note ?? '',
-            credit_limit: row.credit_limit !== null && row.credit_limit !== undefined
-              ? String(row.credit_limit)
-              : '',
-            billing_day: row.billing_day !== null && row.billing_day !== undefined
-              ? String(row.billing_day)
-              : '',
-            payment_due_day: row.payment_due_day !== null && row.payment_due_day !== undefined
-              ? String(row.payment_due_day)
-              : '',
-            bank_name: row.bank_name ?? '',
-            card_last_four: row.card_last_four ?? '',
-            hidden: row.hidden ?? false,
-          })
-        }}
+        onEdit={populateEditForm}
         onRestore={(row) => void onRestore(row)}
         onAdjustBalance={(row) => openBalanceAdjustment(row)}
         onClickAccount={(row) =>
@@ -746,7 +815,15 @@ export function AccountsPage() {
                     })}
                   </div>
                   <div className="space-y-1">
-                    <Label>{t('accounts.balance.adjust.target')}</Label>
+                    <Label>{balanceAdjustment.row.account_type === 'credit_card'
+                      ? t(balanceAdjustment.overpayment ? 'accounts.credit.overpayment' : 'accounts.bankcard.currentOwed')
+                      : t('accounts.balance.adjust.target')}</Label>
+                    {balanceAdjustment.row.account_type === 'credit_card' ? <div className="flex gap-2">
+                      <Button variant={!balanceAdjustment.overpayment ? 'default' : 'outline'}
+                        onClick={() => setBalanceAdjustment({ ...balanceAdjustment, overpayment: false })}>{t('accounts.bankcard.currentOwed')}</Button>
+                      <Button variant={balanceAdjustment.overpayment ? 'default' : 'outline'}
+                        onClick={() => setBalanceAdjustment({ ...balanceAdjustment, overpayment: true })}>{t('accounts.credit.overpayment')}</Button>
+                    </div> : null}
                     <Input
                       autoFocus
                       inputMode="decimal"

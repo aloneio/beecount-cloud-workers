@@ -27,6 +27,7 @@ import { randomUUID } from 'crypto';
 import { hashPassword, verifyPassword } from '../auth';
 import { insertAuditLog } from '../lib/audit';
 import { getRagService } from '../services/rag-refresh';
+import { httpError } from '../lib/http-error';
 
 // ===========================
 // 辅助函数
@@ -37,19 +38,22 @@ function nowUtc(): string {
   return new Date().toISOString();
 }
 
+/** 在线判定窗口(毫秒)——对齐原版 config.device_online_window_minutes=10(本地曾误用 5 分钟) */
+const DEVICE_ONLINE_WINDOW_MS = 10 * 60 * 1000;
+
 // ===========================
 // Schema 定义
 // ===========================
 
 /** 创建用户请求 */
-const AdminUserCreateSchema = z.object({
+export const AdminUserCreateSchema = z.object({
   email: z.string().email(),
   password: z.string().min(8),
   is_enabled: z.boolean().default(true),
 });
 
 /** 更新用户请求 */
-const AdminUserPatchSchema = z.object({
+export const AdminUserPatchSchema = z.object({
   email: z.string().email().optional(),
   is_enabled: z.boolean().optional(),
 });
@@ -120,7 +124,7 @@ adminRouter.use('/*', async (c, next) => {
     .first<{ is_admin: number }>();
 
   if (!user || !user.is_admin) {
-    return c.json({ error: 'Forbidden' }, 403);
+    return httpError(c, 403, 'Admin required');
   }
 
   await next();
@@ -139,7 +143,7 @@ adminRouter.get('/health', async (c) => {
     // 查询在线用户数（5分钟内有活动视为在线）
     let onlineCount = 0;
     try {
-      const onlineThreshold = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+      const onlineThreshold = new Date(Date.now() - DEVICE_ONLINE_WINDOW_MS).toISOString();
       const onlineResult = await db
         .prepare(`SELECT COUNT(DISTINCT user_id) as count 
                   FROM devices 
@@ -302,7 +306,7 @@ adminRouter.post('/users', zValidator('json', AdminUserCreateSchema), async (c) 
     .first();
 
   if (existing) {
-    return c.json({ error: 'Email already exists' }, 409);
+    return httpError(c, 409, 'User email exists');
   }
 
   const userId = randomUUID();
@@ -355,14 +359,14 @@ adminRouter.patch('/users/:id', zValidator('json', AdminUserPatchSchema), async 
     .first();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   // 阻止禁用管理员用户（与原版对齐）
   if (req.is_enabled === false) {
     const targetUser = await db.prepare('SELECT is_admin FROM users WHERE id = ?').bind(userId).first<{ is_admin: number }>();
     if (targetUser?.is_admin) {
-      return c.json({ error: 'Cannot disable an admin user' }, 400);
+      return httpError(c, 400, 'Cannot disable an admin user');
     }
   }
 
@@ -374,7 +378,7 @@ adminRouter.patch('/users/:id', zValidator('json', AdminUserPatchSchema), async 
       .first();
 
     if (existing) {
-      return c.json({ error: 'Email already exists' }, 409);
+      return httpError(c, 409, 'Email already in use');
     }
 
     await db.prepare('UPDATE users SET email = ? WHERE id = ?').bind(req.email.toLowerCase(), userId).run();
@@ -409,7 +413,7 @@ adminRouter.patch('/users/:id', zValidator('json', AdminUserPatchSchema), async 
     }>();
 
   if (!row) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   const response: AdminUserOut = {
@@ -445,19 +449,19 @@ adminRouter.delete('/users/:id', async (c) => {
   // 不能删除自己
   const currentUserId = c.get('userId');
   if (userId === currentUserId) {
-    return c.json({ error: 'Cannot delete yourself' }, 400);
+    return httpError(c, 400, 'Cannot delete current admin user');
   }
 
   const user = await db.prepare('SELECT id FROM users WHERE id = ?').bind(userId).first();
 
   if (!user) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   // 阻止删除管理员用户（与原版对齐）
   const targetUser = await db.prepare('SELECT is_admin FROM users WHERE id = ?').bind(userId).first<{ is_admin: number }>();
   if (targetUser?.is_admin) {
-    return c.json({ error: 'Cannot delete an admin user' }, 400);
+    return httpError(c, 400, 'Cannot delete an admin user');
   }
 
   const now = nowUtc();
@@ -517,7 +521,7 @@ adminRouter.get('/devices', async (c) => {
   }
   const onlineOnly = c.req.query('online_only') === 'true';
   if (onlineOnly) {
-    const onlineThreshold = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const onlineThreshold = new Date(Date.now() - DEVICE_ONLINE_WINDOW_MS).toISOString();
     whereClause += ' AND d.last_seen_at > ?';
     bindParams.push(onlineThreshold);
   }
@@ -545,7 +549,7 @@ adminRouter.get('/devices', async (c) => {
       user_email: string;
     }>();
 
-  const onlineThreshold = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const onlineThreshold = new Date(Date.now() - DEVICE_ONLINE_WINDOW_MS).toISOString();
 
   if (view === 'sessions') {
     const items = rows.results.map((row) => ({
@@ -612,7 +616,7 @@ adminRouter.get('/devices', async (c) => {
 adminRouter.get('/devices/online', async (c) => {
   const db = c.env.DB;
 
-  const onlineThreshold = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+  const onlineThreshold = new Date(Date.now() - DEVICE_ONLINE_WINDOW_MS).toISOString();
 
   const result = await db
     .prepare(
@@ -627,51 +631,8 @@ adminRouter.get('/devices/online', async (c) => {
   return c.json({
     total_online: result?.total_online ?? 0,
     unique_users: result?.unique_users ?? 0,
-    online_threshold_seconds: 300,
+    online_threshold_seconds: DEVICE_ONLINE_WINDOW_MS / 1000,
   });
-});
-
-// ---------------------------------------------------------------------------
-// POST /admin/devices/:id/revoke - 撤销设备（与原版 POST /{device_id}/revoke 对齐）
-// ---------------------------------------------------------------------------
-
-adminRouter.post('/devices/:id/revoke', async (c) => {
-  const db = c.env.DB;
-  const deviceId = c.req.param('id');
-  const now = new Date().toISOString();
-
-  const device = await db.prepare('SELECT id FROM devices WHERE id = ?').bind(deviceId).first();
-  if (!device) {
-    return c.json({ error: 'Device not found' }, 404);
-  }
-
-  await db.batch([
-    db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ?').bind(now, deviceId),
-    db.prepare("UPDATE refresh_tokens SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL").bind(now, deviceId),
-  ]);
-
-  return c.json({ ok: true, device_id: deviceId });
-});
-
-// ---------------------------------------------------------------------------
-// DELETE /admin/devices/:id - 删除设备
-// ---------------------------------------------------------------------------
-
-adminRouter.delete('/devices/:id', async (c) => {
-  const db = c.env.DB;
-  const deviceId = c.req.param('id');
-
-  const device = await db.prepare('SELECT id FROM devices WHERE id = ?').bind(deviceId).first();
-  if (!device) {
-    return c.json({ error: 'Device not found' }, 404);
-  }
-
-  await db.batch([
-    db.prepare('DELETE FROM refresh_tokens WHERE device_id = ?').bind(deviceId),
-    db.prepare('DELETE FROM devices WHERE id = ?').bind(deviceId),
-  ]);
-
-  return c.json({ ok: true, device_id: deviceId });
 });
 
 // ---------------------------------------------------------------------------
@@ -686,10 +647,11 @@ adminRouter.delete('/devices/:id', async (c) => {
  * - 用于管理员排查问题
  */
 // 修改用户密码
-adminRouter.post('/users/:id/password', zValidator('json', z.object({
+export const AdminUserPasswordChangeSchema = z.object({
   admin_password: z.string(),
-  new_password: z.string().min(8)
-})), async (c) => {
+  new_password: z.string().min(8),
+});
+adminRouter.post('/users/:id/password', zValidator('json', AdminUserPasswordChangeSchema), async (c) => {
   const db = c.env.DB;
   const userId = c.req.param('id');
   const { admin_password, new_password } = c.req.valid('json');
@@ -702,12 +664,12 @@ adminRouter.post('/users/:id/password', zValidator('json', z.object({
     .first<{ id: string; password_hash: string }>();
 
   if (!currentUser) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   const passwordValid = await verifyPassword(currentUser.password_hash, admin_password);
   if (!passwordValid) {
-    return c.json({ error: 'Invalid admin password' }, 401);
+    return httpError(c, 401, 'Admin password mismatch');
   }
 
   // 检查目标用户是否存在
@@ -717,7 +679,7 @@ adminRouter.post('/users/:id/password', zValidator('json', z.object({
     .first();
 
   if (!targetUser) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   // 密码更新与 refresh token 吊销必须是同一事务。
@@ -750,7 +712,7 @@ adminRouter.post('/users/:id/password', zValidator('json', z.object({
     }>();
 
   if (!updatedUser) {
-    return c.json({ error: 'User not found' }, 404);
+    return httpError(c, 404, 'User not found');
   }
 
   const response: AdminUserOut = {
@@ -813,8 +775,8 @@ adminRouter.get('/logs', async (c) => {
 // POST /admin/backups/create - 创建本地备份快照
 // ---------------------------------------------------------------------------
 
-const BackupCreateSchema = z.object({
-  ledger_id: z.string().optional(),
+export const BackupCreateSchema = z.object({
+  ledger_id: z.string(),
   note: z.string().optional(),
 });
 
@@ -825,7 +787,7 @@ adminRouter.post('/backups/create', zValidator('json', BackupCreateSchema), asyn
   const serverNow = nowUtc();
 
   if (!ledgerId) {
-    return c.json({ error: 'ledger_id is required' }, 400);
+    return httpError(c, 400, 'ledger_id is required');
   }
 
   const ledger = await db
@@ -834,7 +796,7 @@ adminRouter.post('/backups/create', zValidator('json', BackupCreateSchema), asyn
     .first<{ id: string; external_id: string }>();
 
   if (!ledger) {
-    return c.json({ error: 'Ledger not found' }, 404);
+    return httpError(c, 404, 'Ledger not found');
   }
 
   const transactions = await db
@@ -954,10 +916,28 @@ adminRouter.get('/backups/artifacts', async (c) => {
 // POST /admin/backups/restore - 恢复备份
 // ---------------------------------------------------------------------------
 
-const BackupRestoreSchema = z.object({
+export const BackupRestoreSchema = z.object({
   snapshot_id: z.string(),
   device_id: z.string().optional(),
 });
+
+// 恢复时把快照中的账户/分类/标签/预算整体回写（按 user/ledger 范围 wipe+repopulate），
+// 对齐上游“恢复带回整个账本”的语义；快照行即投影表的完整行，列名一一对应。
+function restoreProjectionEntities(
+  db: D1Database, table: string, rows: unknown, deleteSql: string, deleteArg: string,
+  overrides: Record<string, string> = {},
+): void {
+  db.prepare(deleteSql).bind(deleteArg).run();
+  if (!Array.isArray(rows)) return;
+  for (const raw of rows) {
+    const merged = { ...(raw as Record<string, unknown>), ...overrides };
+    const cols = Object.keys(merged).filter((k) => merged[k] !== undefined && merged[k] !== null);
+    if (cols.length === 0) continue;
+    const placeholders = cols.map(() => '?').join(',');
+    db.prepare(`INSERT INTO ${table} (${cols.join(',')}) VALUES (${placeholders})`)
+      .bind(...cols.map((c) => merged[c] as string | number | null)).run();
+  }
+}
 
 adminRouter.post('/backups/restore', zValidator('json', BackupRestoreSchema), async (c) => {
   const db = c.env.DB;
@@ -971,15 +951,12 @@ adminRouter.post('/backups/restore', zValidator('json', BackupRestoreSchema), as
     .first<{ id: string; user_id: string; ledger_id: string; snapshot_json: string }>();
 
   if (!snapshot) {
-    return c.json({ error: 'Backup artifact not found' }, 404);
+    // 对齐原版 restore：404 "Snapshot not found"
+    return httpError(c, 404, 'Snapshot not found');
   }
 
-  let snapshotData: Record<string, unknown>;
-  try {
-    snapshotData = JSON.parse(snapshot.snapshot_json);
-  } catch {
-    return c.json({ error: 'Invalid snapshot data' }, 400);
-  }
+  // 对齐原版：json.loads 不捕获解析异常 —— 损坏快照直接抛，走全局 500 INTERNAL_ERROR
+  const snapshotData = JSON.parse(snapshot.snapshot_json) as Record<string, unknown>;
 
   const ledgerExternalId = (snapshotData as { ledger_external_id?: string }).ledger_external_id;
 
@@ -996,7 +973,7 @@ adminRouter.post('/backups/restore', zValidator('json', BackupRestoreSchema), as
   }
 
   if (!targetLedger) {
-    return c.json({ error: 'No ledger found to restore into' }, 404);
+    return httpError(c, 404, 'Ledger not found');
   }
 
   let restoredTransactions = 0;
@@ -1040,8 +1017,9 @@ adminRouter.post('/backups/restore', zValidator('json', BackupRestoreSchema), as
           txAcc.to_account_sync_id, txAcc.to_account_name,
           txRecord.tags_csv ?? null, txRecord.tag_sync_ids_json ?? null, txRecord.attachments_json ?? null,
           txRecord.tx_index ?? 0, txRecord.source_change_id ?? 0,
-          txRecord.exclude_from_stats != null ? (txRecord.exclude_from_stats ? 1 : 0) : null,
-          txRecord.exclude_from_budget != null ? (txRecord.exclude_from_budget ? 1 : 0) : null,
+          // 缺省 False（列是 NOT NULL，不能绑 NULL）
+          txRecord.exclude_from_stats ? 1 : 0,
+          txRecord.exclude_from_budget ? 1 : 0,
           txRecord.created_by_user_id ?? null, txRecord.last_edited_by_user_id ?? null,
           txRecord.currency_code ?? null, txRecord.native_amount ?? null, txRecord.transfer_to_amount ?? null,
         )
@@ -1050,6 +1028,12 @@ adminRouter.post('/backups/restore', zValidator('json', BackupRestoreSchema), as
       restoredTransactions++;
     }
   }
+
+  // 恢复整个账本：账户/分类/标签按 user_id 整体回写，预算按 ledger_id 整体回写
+  restoreProjectionEntities(db, 'user_account_projection', (snapshotData as { accounts?: unknown }).accounts, 'DELETE FROM user_account_projection WHERE user_id = ?', userId, { user_id: userId });
+  restoreProjectionEntities(db, 'user_category_projection', (snapshotData as { categories?: unknown }).categories, 'DELETE FROM user_category_projection WHERE user_id = ?', userId, { user_id: userId });
+  restoreProjectionEntities(db, 'user_tag_projection', (snapshotData as { tags?: unknown }).tags, 'DELETE FROM user_tag_projection WHERE user_id = ?', userId, { user_id: userId });
+  restoreProjectionEntities(db, 'read_budget_projection', (snapshotData as { budgets?: unknown }).budgets, 'DELETE FROM read_budget_projection WHERE ledger_id = ?', targetLedger.id, { ledger_id: targetLedger.id });
 
   await insertAuditLog({
     db, userId, ledgerId: targetLedger.id, action: 'restore', entityType: 'backup_snapshot',
@@ -1214,8 +1198,111 @@ adminRouter.post('/data-cleanup/clean', async (c) => {
   const db = c.env.DB;
   const body = await c.req.json().catch(() => ({ records: [] }));
   const { clean } = await import('../services/data-cleanup/cleaner');
-  const result = await clean(db, body.records || [], c.env.R2);
+  const result = await clean(db, body.records || [], c.env.R2, c.get('userId'));
   return c.json(result);
+});
+
+// ---------------------------------------------------------------------------
+// GET /admin/debug/snapshot/:ledgerExternalId - 诊断：账本最新快照 + 最近的 SyncChanges
+// （对齐原版 admin.py debug_snapshot；本文件统一的 admin 中间件已校验管理员；上游另要求
+//  ops_write scope —— 我们管理员 token 恒带该 scope，实际等价）
+// ---------------------------------------------------------------------------
+
+adminRouter.get('/debug/snapshot/:ledgerExternalId', async (c) => {
+  const db = c.env.DB;
+  const ledgerExternalId = c.req.param('ledgerExternalId');
+  const recentChanges = boundedInt(c.req.query('recent_changes'), 20, 1, 100);
+
+  const ledger = await db
+    .prepare('SELECT id, external_id FROM ledgers WHERE external_id = ?')
+    .bind(ledgerExternalId)
+    .first<{ id: string; external_id: string }>();
+  if (!ledger) {
+    return httpError(c, 404, 'Ledger not found');
+  }
+
+  // 最新快照：payload 可能是 {content: json_str, metadata: {...}}，也可能是裸 dict
+  const snapshotRow = await db
+    .prepare(
+      `SELECT change_id, payload_json, updated_at FROM sync_changes
+       WHERE ledger_id = ? AND entity_type = 'ledger_snapshot'
+       ORDER BY change_id DESC LIMIT 1`
+    )
+    .bind(ledger.id)
+    .first<{ change_id: number; payload_json: string | null; updated_at: string | null }>();
+
+  let snapshotInfo: Record<string, unknown> = { exists: false };
+  if (snapshotRow) {
+    let payload: unknown = snapshotRow.payload_json;
+    if (typeof payload === 'string') {
+      try { payload = JSON.parse(payload); } catch { payload = null; }
+    }
+    const payloadObj = payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? payload as Record<string, unknown>
+      : null;
+    const rawJson = payload ? JSON.stringify(payload) : '';
+    let contentSnapshot: Record<string, unknown> = {};
+    const content = payloadObj?.content;
+    if (typeof content === 'string' && content.trim()) {
+      try { contentSnapshot = JSON.parse(content); } catch { contentSnapshot = {}; }
+    }
+    const metadata = payloadObj?.metadata;
+    const count = (key: string): number => {
+      const value = contentSnapshot[key];
+      return Array.isArray(value) ? value.length : 0;
+    };
+    snapshotInfo = {
+      exists: true,
+      change_id: snapshotRow.change_id,
+      updated_at: snapshotRow.updated_at ?? null,
+      source: metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+        ? ((metadata as Record<string, unknown>).source ?? null)
+        : null,
+      entity_counts: {
+        accounts: count('accounts'),
+        categories: count('categories'),
+        tags: count('tags'),
+        items: count('items'),
+      },
+      raw_preview: rawJson ? rawJson.slice(0, 500) : '',
+    };
+  }
+
+  // 最近的 SyncChanges
+  const recentRows = await db
+    .prepare(
+      `SELECT change_id, entity_type, entity_sync_id, action, updated_at, updated_by_device_id
+       FROM sync_changes WHERE ledger_id = ? ORDER BY change_id DESC LIMIT ?`
+    )
+    .bind(ledger.id, recentChanges)
+    .all<{
+      change_id: number; entity_type: string; entity_sync_id: string; action: string;
+      updated_at: string | null; updated_by_device_id: string | null;
+    }>();
+
+  const entityTypeDistribution: Record<string, number> = {};
+  const items = recentRows.results.map((row) => {
+    entityTypeDistribution[row.entity_type] = (entityTypeDistribution[row.entity_type] ?? 0) + 1;
+    return {
+      change_id: row.change_id,
+      entity_type: row.entity_type,
+      entity_sync_id: row.entity_sync_id,
+      action: row.action,
+      updated_at: row.updated_at ?? null,
+      updated_by_device_id: row.updated_by_device_id ?? null,
+    };
+  });
+
+  return c.json({
+    ledger_id: ledger.external_id,
+    ledger_internal_id: ledger.id,
+    snapshot: snapshotInfo,
+    recent_changes: {
+      count: items.length,
+      entity_type_distribution: entityTypeDistribution,
+      items,
+    },
+  });
 });
 
 export default adminRouter;

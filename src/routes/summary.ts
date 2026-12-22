@@ -13,7 +13,13 @@
  */
 
 import { Hono } from 'hono';
-import { reportingAmounts, summarizeUnconverted } from '../lib/reporting-currency';
+import { httpError, validationError } from '../lib/http-error';
+import { roundCurrencyAmount } from '../lib/money';
+
+
+function nowUtc(): string {
+  return new Date().toISOString();
+}
 
 type Bindings = {
   DB: D1Database;
@@ -24,7 +30,8 @@ type Variables = {
   userId: string;
 };
 
-const summaryRouter = new Hono<{ Bindings: Bindings; Variables: Variables }>();
+export function buildSummaryRouter(injectedDb?: D1Database) {
+  const summaryRouter = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
 /**
  * GET /read/summary - 单账本快速统计
@@ -42,94 +49,72 @@ const summaryRouter = new Hono<{ Bindings: Bindings; Variables: Variables }>();
  */
 summaryRouter.get('/', async (c) => {
   const userId = c.get('userId');
-  const db = c.env.DB;
+  const db = injectedDb ?? c.env.DB;
   const ledgerExternalId = c.req.query('ledger_id');
 
   if (!ledgerExternalId) {
-    return c.json({ error: 'ledger_id is required' }, 400);
+    // 对齐原版 Query(..., min_length=1)：缺失 ledger_id 是 422 验证 envelope
+    return validationError(c, [{
+      type: 'missing',
+      loc: ['query', 'ledger_id'],
+      msg: 'Field required',
+      input: null,
+    }]);
   }
 
-  const ledger = await db
+  let ledger = await db
     .prepare('SELECT id, external_id, currency FROM ledgers WHERE user_id = ? AND external_id = ?')
     .bind(userId, ledgerExternalId)
     .first<{ id: string; external_id: string; currency: string | null }>();
 
   if (!ledger) {
-    return c.json({ error: 'Ledger not found' }, 404);
+    // 支持共享账本成员(对齐上游 _require_ledger)
+    ledger = await db
+      .prepare('SELECT l.id, l.external_id, l.currency FROM ledgers l JOIN ledger_members lm ON l.id = lm.ledger_id WHERE lm.user_id = ? AND l.external_id = ?')
+      .bind(userId, ledgerExternalId)
+      .first<{ id: string; external_id: string; currency: string | null }>();
   }
 
-  const rows = await db
+  if (!ledger) {
+    return httpError(c, 404, 'Ledger not found');
+  }
+
+  // 对齐上游 _projection_totals(_shared.py:429):
+  // tx_count/latest 不过滤标记笔;income/expense 排除 exclude_from_stats;
+  // balance 用全部收支差(native_amount 回退 amount,「余额=钱的位置」口径)
+  const stats = await db
     .prepare(
       `SELECT
-         tx_type, amount, native_amount, currency_code, happened_at
+         COUNT(*) as tx_count,
+         COALESCE(SUM(CASE WHEN tx_type = 'income' AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false) THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as income_total,
+         COALESCE(SUM(CASE WHEN tx_type = 'expense' AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false) THEN COALESCE(native_amount, amount) ELSE 0 END), 0) as expense_total,
+         COALESCE(SUM(CASE WHEN tx_type = 'income' THEN COALESCE(native_amount, amount) WHEN tx_type = 'expense' THEN -COALESCE(native_amount, amount) ELSE 0 END), 0) as balance_all,
+         MAX(happened_at) as last_tx_at
        FROM read_tx_projection
-       WHERE ledger_id = ?
-       AND (exclude_from_stats IS NULL OR exclude_from_stats = 0 OR exclude_from_stats = false)`
+       WHERE ledger_id = ?`
     )
     .bind(ledger.id)
-    .all<{ tx_type: string; amount: number; native_amount: number | null; currency_code: string | null; happened_at: string }>();
-
-  const baseCurrency = (ledger.currency || 'CNY').toUpperCase();
-  const reportingRows = rows.results.map((row) => ({ ...row, ledger_currency: baseCurrency }));
-  const { amounts, missing } = await reportingAmounts(
-    db,
-    userId,
-    reportingRows,
-    baseCurrency,
-  );
-  const unconverted = summarizeUnconverted(reportingRows, amounts, baseCurrency);
-  const missingCurrencies = new Set([...missing, ...unconverted.map((row) => row.currency)]);
-  let incomeTotal = 0;
-  let expenseTotal = 0;
-  for (const [index, row] of rows.results.entries()) {
-    const converted = amounts[index];
-    if (converted == null) continue;
-    if (row.tx_type === 'income') incomeTotal += converted;
-    if (row.tx_type === 'expense') expenseTotal += converted;
-  }
-  const happenedAt = rows.results.map((row) => row.happened_at).sort();
+    .first<{
+      tx_count: number;
+      income_total: number;
+      expense_total: number;
+      balance_all: number;
+      last_tx_at: string | null;
+    }>();
 
   return c.json({
     ledger_id: ledger.external_id,
-    transaction_count: rows.results.length,
-    income_total: incomeTotal,
-    expense_total: expenseTotal,
-    balance: incomeTotal - expenseTotal,
-    latest_happened_at: happenedAt.at(-1) ?? null,
-    currency: baseCurrency,
-    missing_currencies: [...missingCurrencies].sort(),
-    unconverted,
+    transaction_count: stats?.tx_count ?? 0,
+    // 尾差修整(issue #165)：SQLite REAL SUM 直出会有分以下尾差，
+    // 按账本币种精度舍入并归一负零（对齐原版 summary.py）。
+    income_total: roundCurrencyAmount(stats?.income_total ?? 0, ledger.currency),
+    expense_total: roundCurrencyAmount(stats?.expense_total ?? 0, ledger.currency),
+    balance: roundCurrencyAmount(stats?.balance_all ?? 0, ledger.currency),
+    latest_happened_at: stats?.last_tx_at ?? null,
   });
 });
 
+  return summaryRouter;
+}
 
-// GET /read/summary/workspace/ledger-counts - 获取账本统计
-summaryRouter.get('/workspace/ledger-counts', async (c) => {
-  const userId = c.get('userId');
-  const db = c.env.DB;
-  const ledgerExternalId = c.req.query('ledger_id') ?? null;
-
-  let ledgerQuery = 'SELECT id FROM ledgers WHERE user_id = ?';
-  const ledgerParams: string[] = [userId];
-  if (ledgerExternalId) { ledgerQuery += ' AND external_id = ?'; ledgerParams.push(ledgerExternalId); }
-
-  const ledgers = await db.prepare(ledgerQuery).bind(...ledgerParams).all<{ id: string }>();
-  if (ledgers.results.length === 0) {
-    return c.json({ tx_count: 0, days_since_first_tx: 0, distinct_days: 0, first_tx_at: null });
-  }
-
-  const ids = ledgers.results.map((l) => l.id);
-  const row = await db.prepare(`SELECT COUNT(*) as cnt, MIN(happened_at) as first_at FROM read_tx_projection WHERE ledger_id IN (${ids.map(() => '?').join(',')})`).bind(...ids).first<{ cnt: number; first_at: string | null }>();
-
-  const txCount = row?.cnt ?? 0;
-  const firstAt = row?.first_at ?? null;
-  let daysSinceFirstTx = 0;
-  if (firstAt) {
-    const diff = Date.now() - new Date(firstAt).getTime();
-    daysSinceFirstTx = Math.floor(diff / (1000 * 60 * 60 * 24)) + 1;
-  }
-
-  return c.json({ tx_count: txCount, days_since_first_tx: daysSinceFirstTx, distinct_days: 0, first_tx_at: firstAt });
-});
-
-export default summaryRouter;
+export default buildSummaryRouter();

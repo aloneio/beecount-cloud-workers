@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   createCategory,
   createTransaction,
+  fetchSharedResources,
   fetchWorkspaceAccounts,
   fetchWorkspaceCategories,
   fetchWorkspaceTags,
@@ -28,10 +29,12 @@ import {
 } from '@beecount/web-features'
 
 import { useLedgerWrite } from '../app/useLedgerWrite'
+import { useAttachmentPreview } from '../context/AttachmentPreviewContext'
 import { useAttachmentCache } from '../context/AttachmentCacheContext'
 import { useAuth } from '../context/AuthContext'
 import { useLedgers } from '../context/LedgersContext'
 import { localizeError } from '../i18n/errors'
+import { bundleToReadResources } from '../lib/shared-ledger-mappers'
 import { onOpenEditCategory, onOpenEditTx, onOpenNewTx } from '../lib/txDialogEvents'
 
 /**
@@ -49,14 +52,13 @@ import { onOpenEditCategory, onOpenEditTx, onOpenNewTx } from '../lib/txDialogEv
  * 编辑分类暂时仍走 navigate 到 /app/categories(分类编辑表单依赖 inline form
  * 的 icon picker / parent picker,数据流复杂,后续单独再做全局化)。
  */
-const VALUATION_ACCOUNT_TYPES = new Set(['real_estate', 'vehicle', 'investment', 'insurance', 'social_fund', 'loan'])
-
 export function GlobalEditDialogs() {
   const t = useT()
   const toast = useToast()
   const { token } = useAuth()
   const { ledgers, currency, activeLedgerId } = useLedgers()
   const { previewMap: iconPreviewByFileId, resolvePreview } = useAttachmentCache()
+  const previewAttachment = useAttachmentPreview()
   const { retryOnConflict, isWriteConflict } = useLedgerWrite()
 
   const [editTxOpen, setEditTxOpen] = useState(false)
@@ -115,21 +117,31 @@ export function GlobalEditDialogs() {
       if (!ledgerId) return
       setRefsLoading(true)
       try {
-        const [accts, cats, tagsList] = await Promise.all([
-          fetchWorkspaceAccounts(token, { ledgerId, limit: 500 }),
-          fetchWorkspaceCategories(token, { ledgerId, limit: 500 }),
-          fetchWorkspaceTags(token, { ledgerId, limit: 500 }),
-        ])
-        setEditTxAccounts(accts)
-        setEditTxCategories(cats)
-        setEditTxTags(tagsList)
+        const targetLedger = ledgers.find((l) => l.ledger_id === ledgerId)
+        if (targetLedger?.is_shared) {
+          // 共享账本必须使用账本 Owner 的分类 / 账户 / 标签，避免混入当前 Editor 自己的资源
+          const bundle = await fetchSharedResources(token, ledgerId)
+          const mapped = bundleToReadResources(bundle)
+          setEditTxAccounts(mapped.accounts as unknown as WorkspaceAccount[])
+          setEditTxCategories(mapped.categories as unknown as WorkspaceCategory[])
+          setEditTxTags(mapped.tags as unknown as WorkspaceTag[])
+        } else {
+          const [accts, cats, tagsList] = await Promise.all([
+            fetchWorkspaceAccounts(token, { ledgerId, limit: 500 }),
+            fetchWorkspaceCategories(token, { ledgerId, limit: 500 }),
+            fetchWorkspaceTags(token, { ledgerId, limit: 500 }),
+          ])
+          setEditTxAccounts(accts)
+          setEditTxCategories(cats)
+          setEditTxTags(tagsList)
+        }
       } catch (err) {
         notifyError(err)
       } finally {
         setRefsLoading(false)
       }
     },
-    [token, notifyError],
+    [token, ledgers, notifyError],
   )
 
   // 监听全局 openEditTx 事件 — 任何页 dispatch 都会被这里接住
@@ -144,16 +156,15 @@ export function GlobalEditDialogs() {
         editingOwnerUserId: tx.created_by_user_id || '',
         tx_type: tx.tx_type,
         amount: String(tx.amount),
-        transfer_currency_mode: tx.transfer_to_amount != null ? 'different' : 'same',
-        transfer_to_amount: tx.transfer_to_amount != null ? String(tx.transfer_to_amount) : '',
         happened_at: tx.happened_at,
         // v30 多币种:回显该笔币种 + 原币种(提交时币种未变不发字段,金额
         // 变更折算由 server L14 隐含汇率联动,防快照漂移)
         currency: (tx.currency_code || '').toUpperCase(),
         original_currency: (tx.currency_code || '').toUpperCase(),
         note: tx.note || '',
+        category_id: tx.category_id || '',
         category_name: tx.category_name || '',
-        category_kind: (tx.category_kind as TxForm['category_kind']) || tx.tx_type,
+        category_kind: (tx.category_kind as TxForm['category_kind']) || 'expense',
         account_name: tx.account_name || '',
         from_account_name: tx.from_account_name || '',
         to_account_name: tx.to_account_name || '',
@@ -239,25 +250,6 @@ export function GlobalEditDialogs() {
       }
     }
 
-    const fromCurrency = (editTxAccounts.find((a) => (a.name || '').trim() === editTxForm.from_account_name.trim())?.currency || '').toUpperCase()
-    const toCurrency = (editTxAccounts.find((a) => (a.name || '').trim() === editTxForm.to_account_name.trim())?.currency || '').toUpperCase()
-    const isDifferentCurrencyTransfer = editTxForm.tx_type === 'transfer' && editTxForm.transfer_currency_mode === 'different'
-    if (editTxForm.tx_type === 'transfer' && fromCurrency && toCurrency) {
-      if (!isDifferentCurrencyTransfer && fromCurrency !== toCurrency) {
-        notifyError(new Error(t('transactions.error.transferSameCurrencyRequired')))
-        return false
-      }
-      if (isDifferentCurrencyTransfer && fromCurrency === toCurrency) {
-        notifyError(new Error(t('transactions.error.transferDifferentCurrencyRequired')))
-        return false
-      }
-    }
-    const transferToAmount = isDifferentCurrencyTransfer ? Number(editTxForm.transfer_to_amount.trim()) : null
-    if (isDifferentCurrencyTransfer && (!Number.isFinite(transferToAmount) || (transferToAmount ?? 0) <= 0)) {
-      notifyError(new Error(t('transactions.error.transferToAmountInvalid')))
-      return false
-    }
-
     // v30 多币种:共享 helper(override 口径/编辑防漂移/改回本位币),与
     // TransactionsPage 提交完全同一实现。
     const ledgerBase = (
@@ -292,14 +284,30 @@ export function GlobalEditDialogs() {
       }
     }
 
+    const resolvedCategoryId =
+      editTxForm.tx_type === 'transfer'
+        ? null
+        : (editTxForm.category_id || '').trim() ||
+          editTxCategories.find(
+            (c) =>
+              c.kind === editTxForm.tx_type &&
+              (c.name || '').trim().toLowerCase() ===
+                editTxForm.category_name.trim().toLowerCase(),
+          )?.id ||
+          null
+
     const payload = {
       tx_type: editTxForm.tx_type,
       amount: amountNum,
-      transfer_to_amount: editTxForm.tx_type === 'transfer' ? transferToAmount : null,
       happened_at: editTxForm.happened_at,
       note: editTxForm.note.trim() || null,
-      category_name: editTxForm.category_name.trim() || null,
-      category_kind: editTxForm.category_kind || editTxForm.tx_type,
+      category_id: resolvedCategoryId,
+      category_name:
+        editTxForm.tx_type === 'transfer'
+          ? null
+          : editTxForm.category_name.trim() || null,
+      category_kind:
+        editTxForm.tx_type === 'transfer' ? null : editTxForm.tx_type,
       account_name:
         editTxForm.tx_type === 'transfer'
           ? null
@@ -345,6 +353,9 @@ export function GlobalEditDialogs() {
   }, [
     editTxLedgerId,
     editTxForm,
+    editTxCategories,
+    editTxAccounts,
+    ledgers,
     token,
     retryOnConflict,
     isWriteConflict,
@@ -446,9 +457,8 @@ export function GlobalEditDialogs() {
       page={1}
       pageSize={20}
       accounts={editTxAccounts.filter((a) => {
-        // transfer 允许估值账户参与资金流；普通收支继续排除估值账户。
-        if (editTxForm.tx_type === 'transfer') return true
-        if (VALUATION_ACCOUNT_TYPES.has(a.account_type || '')) return false
+        // 币种优先联动:账户下拉只显示「表单所选币种(默认=账本主币种)」的
+        // 账户,防止选出币种与账户不一致的组合(与 TransactionsPage 同规则)
         const wanted = (editTxForm.currency || editTxBase).toUpperCase()
         return ((a.currency || 'CNY').trim().toUpperCase()) === wanted
       })}
@@ -468,7 +478,7 @@ export function GlobalEditDialogs() {
       onUploadAttachment={(file) => uploadTransactionImage(token, editTxLedgerId, file)}
       onReset={() => setEditTxForm(txDefaults())}
       onReload={() => undefined}
-      onPreviewAttachment={async () => undefined}
+      onPreviewAttachment={previewAttachment}
       resolveAttachmentPreviewUrl={(ref) => resolvePreview(ref.cloudFileId || '')}
       iconPreviewUrlByFileId={iconPreviewByFileId}
       onEdit={() => undefined}

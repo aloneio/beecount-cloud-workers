@@ -1,5 +1,6 @@
 import {
   Activity,
+  Images,
   Archive,
   BookOpen,
   Bot,
@@ -9,6 +10,7 @@ import {
   Languages,
   LogOut,
   Moon,
+  Repeat2,
   Smartphone,
   Sparkles,
   Sun,
@@ -135,6 +137,9 @@ export function AvatarDropdown({
           >
             {t('nav.budgets')}
           </MenuButton>
+          <MenuButton icon={Repeat2} active={currentSection === 'recurring'} onClick={() => onNavigate('recurring')}>
+            {t('nav.recurring')}
+          </MenuButton>
           <MenuButton
             icon={BookOpen}
             active={currentSection === 'ledgers'}
@@ -142,6 +147,7 @@ export function AvatarDropdown({
           >
             {t('nav.ledgers')}
           </MenuButton>
+          <MenuButton icon={Images} active={currentSection === 'attachments'} onClick={() => onNavigate('attachments')}>{t('attachments.title')}</MenuButton>
           <MenuButton icon={Sparkles} onClick={onOpenAnnualReport}>
             {t('nav.annualReport')}
           </MenuButton>
